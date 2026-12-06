@@ -15,6 +15,7 @@ from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "model"))
 from asm import assemble          # noqa: E402
 from sim import CFG_FIELDS, N_CFG_REGS  # noqa: E402
+from protocols import i2c_word, i2c_wired_and, I2CTarget  # noqa: E402
 
 NOP, WR_IMEM, WR_CFG, WR_TXF, RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG = range(10)
 PROG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "programs")
@@ -45,6 +46,7 @@ class Host:
         self.cs_n = 1
         self.pins_lo = 0          # engine pins 0..4 -> ui[7:3]
         self.loopback = None      # (uo bit, engine pin) copied every cycle
+        self.uio_device = None    # f(uio_out, uio_oe) -> uio_in, called every cycle
 
     def _apply(self):
         self.dut.ui_in.value = (self.pins_lo << 3) | (self.mosi << 2) | (self.cs_n << 1) | self.sck
@@ -69,6 +71,9 @@ class Host:
                 b = (int(self.dut.uo_out.value) >> uo_bit) & 1
                 self.pins_lo = (self.pins_lo & ~(1 << pin)) | (b << pin)
                 self._apply()
+            if self.uio_device is not None:
+                self.dut.uio_in.value = self.uio_device(int(self.dut.uio_out.value),
+                                                        int(self.dut.uio_oe.value))
 
     async def frame(self, cmd, eng=0, addr=0, data=0):
         word = (cmd << 28) | (eng << 24) | (addr << 16) | (data & 0xFFFF)
@@ -176,3 +181,47 @@ async def test_spi_controller_loopback_via_spi(dut):
     assert status & (1 << 5), f"engine 1 RX FIFO should be non-empty, status={status:#06x}"
     rx = [await h.read(RD_RXF, 1) & 0xFF for _ in range(2)]
     assert rx == [0xA5, 0x3C], f"rx={[hex(v) for v in rx]}"
+
+
+@cocotb.test()
+async def test_concurrent_uart_and_i2c_via_spi(dut):
+    """Both engines at once, loaded over SPI: engine 0 UART TX on uo[0],
+    engine 1 I2C controller on uio[0]/uio[1] talking to an I2C target."""
+    h = Host(dut)
+    await h.start()
+    tgt = I2CTarget(addr=0x50, stretch=10)
+
+    def bus(uio_out, uio_oe):
+        sda, scl, uio_in = i2c_wired_and(uio_out, uio_oe, tgt)
+        tgt.step(sda, scl)
+        return uio_in
+
+    h.uio_device = bus
+    DIV = 4
+    await h.load(0, prog("uart_tx.asm"), clkdiv_int=DIV, out_base=5, out_count=1,
+                 side_base=5, out_shr=1)
+    await h.load(1, prog("i2c_controller.asm"), clkdiv_int=2, set_base=12, set_count=2,
+                 out_base=12, out_count=1, in_base=12, side_base=13)
+    samples = []
+
+    async def monitor():
+        while True:
+            await RisingEdge(dut.clk)
+            samples.append(int(dut.uo_out.value) & 1)
+
+    mon = cocotb.start_soon(monitor())
+    await h.frame(CTRL, 0, 0, 0x0033)              # restart + enable engines 0 and 1
+    A = 0x50 << 1
+    for w in (i2c_word(A, start=True), i2c_word(0x08), i2c_word(0xC0),
+              i2c_word(0xDE, stop=True)):
+        await h.frame(WR_TXF, 1, 0, w)
+    for b in (0x4F, 0x4B):                         # "OK" on the UART meanwhile
+        await h.frame(WR_TXF, 0, 0, b)
+    await ClockCycles(dut.clk, 3000)
+    mon.cancel()
+    acks = []
+    while (await h.frame(NOP)) & (1 << 5):         # engine 1 RX FIFO not empty
+        acks.append(await h.read(RD_RXF, 1) & 1)
+    assert uart_decode(samples, DIV * 8) == [0x4F, 0x4B]
+    assert acks == [0, 0, 0, 0], f"acks={acks}"
+    assert tgt.mem[0x08:0x0A] == bytes([0xC0, 0xDE])

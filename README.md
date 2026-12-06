@@ -8,9 +8,9 @@ built on [Tiny Tapeout](https://tinytapeout.com) (IHP 130 nm CMOS5L, 8x4 tiles).
 
 Instead of hardwired UART/SPI/I2C blocks, the chip contains small **programmable pin
 engines**. Each protocol is a short program (2–23 instructions) loaded by a host over
-SPI — so new protocols can be added **after fabrication**.
+SPI - so new protocols can be added **after fabrication**.
 
-- **2 engines** running independently, cycle-exact timing (1 instruction per tick)
+- **2 engines** running different protocols at the same time, cycle-exact timing (1 instruction per tick)
 - 16-bit custom ISA: 8 opcodes (`JMP WAIT IN OUT PUSH/PULL MOV SET SYS`), side-set + delay
 - Per-engine fractional clock divider, 4-deep TX/RX FIFOs, autopull/autopush
 - Hardware **CRC unit** (configurable polynomial/width) and cross-engine flags
@@ -32,7 +32,7 @@ Full specification: [docs/isa.md](docs/isa.md)
 | WS2812 / NeoPixel | [ws2812.asm](programs/ws2812.asm) | 4 | pulse-width decoder (800 kHz, fractional divider) |
 | CRC-8/16 streaming | [crc_stream.asm](programs/crc_stream.asm) | 4 | CRC-8/SMBUS check value |
 
-JTAG and WS2812 are protocols the hardware was **not** designed for — they reuse the
+JTAG and WS2812 are protocols the hardware was **not** designed for - they reuse the
 same OUT/IN/side-set mechanics.
 
 ## Pinout
@@ -62,6 +62,8 @@ The RTL is checked **cycle by cycle** against a Python golden model (`model/sim.
 every clock compares pins, flags, host read data and every engine register.
 
 - **Directed lockstep tests**: all protocols above, CRC, flags, host STEP/EXEC
+- **Concurrency**: UART TX on engine 0 and I2C on engine 1 running simultaneously
+  (lockstep, and full chip over SPI incl. gate level)
 - **Constrained-random lockstep**: random programs, configs, pin activity and host
   traffic on all engines (100 seeds × 4,000 cycles, 0 mismatches)
 - **Independent reference devices** in `model/protocols.py` (not derived from the model)
@@ -99,7 +101,7 @@ python3 model/asm.py programs/uart_tx.asm
 | Item | Value |
 |---|---|
 | Process / area | IHP SG13CMOS5L, 8x4 tiles (≈1.0 mm²) |
-| Engines | 2 (4 exceeded 8x4 placement density — see [docs/isa.md §11](docs/isa.md)) |
+| Engines | 2 (4 exceeded 8x4 placement density - see [docs/isa.md §11](docs/isa.md)) |
 | Clock target | 60 MHz (pre-layout logic delay 10.3 ns typical) |
 | Post-layout timing / utilisation | *pending GDS run* |
 
@@ -110,4 +112,4 @@ python3 model/asm.py programs/uart_tx.asm
   only as a test device.
 - Architecture inspired by RP2040 PIO and TI PRU (see the competition brief).
 
-Author: Hashin Israq — Apache-2.0 (except third-party files, see their headers).
+Author: Hashin Israq - Apache-2.0 (except third-party files, see their headers).

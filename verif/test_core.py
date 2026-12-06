@@ -366,6 +366,56 @@ async def test_ws2812(dut):
     assert ws2812_decode([(u >> 1) & 1 for u in samples], 7.5) == grb
 
 
+# ============================== concurrency: UART TX + I2C ==============================
+@cocotb.test()
+async def test_concurrent_uart_and_i2c(dut):
+    """Engine 0 = UART TX (uo[0]), engine 1 = I2C controller (uio[0]=SDA, uio[1]=SCL),
+    running at the same time with interleaved host traffic."""
+    ls = Lockstep(dut)
+    await ls.reset()
+    ls.idle = (0, 0b11)
+    DIV = 4
+    await ls.load(0, prog("uart_tx.asm"), clkdiv_int=DIV, out_base=5, out_count=1,
+                  side_base=5, out_shr=1)
+    await ls.load(1, prog("i2c_controller.asm"), clkdiv_int=2, set_base=12, set_count=2,
+                  out_base=12, out_count=1, in_base=12, side_base=13)
+    await ls.ctrl(0b0011, 0b0011)
+    tgt = I2CTarget(addr=0x50, stretch=10)
+    A = 0x50 << 1
+    uart_tx = list(b"Hello, I2C!")
+    i2c_tx = [i2c_word(A, start=True), i2c_word(0x20), i2c_word(0x11), i2c_word(0x22),
+              i2c_word(0x33, stop=True),
+              i2c_word(A, start=True), i2c_word(0x20), i2c_word(A | 1, start=True),
+              i2c_word(0xFF, ack_bit=0), i2c_word(0xFF, ack_bit=0),
+              i2c_word(0xFF, ack_bit=1, stop=True)]
+    up, ip, i2c_rx, samples = list(uart_tx), list(i2c_tx), [], []
+    uio_out = uio_oe = 0
+    overlap = 0
+    for cyc in range(12000):
+        sda, scl, uio_in = i2c_wired_and(uio_out, uio_oe, tgt)
+        tgt.step(sda, scl)
+        op = None
+        if cyc % 2 == 0 and up and len(ls.model.eng[0].txf) < 4:
+            op = (WR_TXF, 0, 0, up.pop(0))
+        elif ip and len(ls.model.eng[1].txf) < 4:
+            op = (WR_TXF, 1, 0, ip.pop(0))
+        elif ls.model.eng[1].rxf:
+            op = (RD_RXF, 1, 0, 0)
+        (uo, uio_out, uio_oe), rd = await ls.cycle(op, 0, uio_in)
+        samples.append(uo & 1)
+        if op and op[0] == RD_RXF:
+            i2c_rx.append(rd & 0x1FF)
+        # both engines busy on their buses in the same cycle
+        if (uo & 1) == 0 and (uio_oe & 3):
+            overlap += 1
+    assert uart_decode(samples, DIV * 8) == uart_tx
+    assert [w & 1 for w in i2c_rx[:8]] == [0] * 8, f"acks {[w & 1 for w in i2c_rx]}"
+    assert [(w >> 1) & 0xFF for w in i2c_rx[8:]] == [0x11, 0x22, 0x33]
+    assert tgt.mem[0x20:0x23] == bytes([0x11, 0x22, 0x33])
+    assert overlap > 1000, f"engines barely overlapped ({overlap} cycles)"
+    dut._log.info(f"UART + I2C concurrently: {overlap} cycles with both buses active")
+
+
 # ============================== constrained random ==============================
 @cocotb.test()
 async def test_random_lockstep(dut):
