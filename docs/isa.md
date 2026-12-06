@@ -260,10 +260,22 @@ AUTOPULL=1, AUTOPUSH=1, PULL_THRESH=PUSH_THRESH=8, OUT_SHR=IN_SHR=0 (MSB first)
 
 SCK = tick_rate / 4. CS handled by a second engine or a SET wrapper (v0.2).
 
-### 10.3 I2C controller
+### 10.3 UART RX (8N1, 8x oversampling) — `programs/uart_rx.asm`
 
-Uses PINDIRS for open-drain (SET pindirs 1 = pull low, 0 = release).
-`WAIT gpio scl 1` implements clock stretching. Full program: week 3.
+10 instructions. Samples mid-bit, checks the stop bit with `JMP pin`, drops a bad
+frame and raises the host IRQ on a framing error, then resynchronizes on the idle line.
+
+### 10.4 I2C controller — `programs/i2c_controller.asm`
+
+23 instructions, byte level, open-drain through PINDIRS (`SET pins, 0` once; dir 1 =
+pull low). One TX word per byte: `[15]` START/repeated START, `[14]` STOP,
+`[13:6]` byte (0xFF to read), `[5]` 9th bit (1 = release for target ACK / NACK,
+0 = controller ACK). One RX word per byte: `[8:1]` sampled SDA, `[0]` 9th bit
+(0 = ACK). Every SCL release waits on `WAIT 1 gpio SCL`, so clock stretching works.
+SCL period = 18 ticks (100 kHz at 60 MHz: CLKDIV = 33.33).
+
+Verified against a behavioral I2C target (model/protocols.py): write, register-pointer
+set, repeated-START read with ACK/NACK, wrong-address NACK, 25-cycle clock stretching.
 
 ---
 

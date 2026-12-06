@@ -17,6 +17,7 @@ from cocotb.triggers import FallingEdge, ReadOnly, RisingEdge, Timer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "model"))
 from asm import assemble                                    # noqa: E402
+from protocols import uart_wave, i2c_word, i2c_wired_and, I2CTarget  # noqa: E402
 from sim import (Chip, CFG_FIELDS, N_CFG_REGS, WR_IMEM, WR_CFG, WR_TXF,  # noqa: E402
                  RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG)
 
@@ -48,6 +49,7 @@ class Lockstep:
         self.model = Chip(N)
         self.ncycles = 0
         self.clk_started = False
+        self.idle = (0, 0)            # (pins_lo, uio) driven when a cycle gives none
 
     async def reset(self):
         d = self.dut
@@ -63,9 +65,11 @@ class Lockstep:
         d.rst_n.value = 1
         self.model = Chip(N)
 
-    async def cycle(self, op=None, pins_lo=0, uio=0):
+    async def cycle(self, op=None, pins_lo=None, uio=None):
         """One clock: drive inputs (at falling edge), clock RTL and model, compare."""
         d = self.dut
+        pins_lo = self.idle[0] if pins_lo is None else pins_lo
+        uio = self.idle[1] if uio is None else uio
         d.pin_in_lo.value = pins_lo
         d.uio_in.value = uio
         if op is None:
@@ -218,6 +222,68 @@ async def test_flags_and_debug(dut):
     await ls.cycle((EXEC, 0, 0, assemble("set y, 9").words[0]))
     _, y0 = await ls.cycle((RD_DBG, 0, 2, 0))
     assert y0 == 9
+
+
+# ============================== week 3: UART RX, I2C ==============================
+@cocotb.test()
+async def test_uart_rx(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    ls.idle = (1, 0)                                # RX line idle high during setup
+    DIV = 4
+    await ls.load(0, prog("uart_rx.asm"), clkdiv_int=DIV, in_base=0, jmp_pin=0, in_shr=1)
+    await ls.ctrl(0b0001, 0b0001)
+    data, rx = [0x55, 0xA3, 0x00, 0xFF, 0x81, 0x3C], []
+    wave = uart_wave(data[:3], DIV * 8) + uart_wave([0x99], DIV * 8, bad_stop={0}) \
+        + uart_wave(data[3:], DIV * 8)
+    for lvl in wave:
+        op = (RD_RXF, 0, 0, 0) if ls.model.eng[0].rxf else None
+        _, rd = await ls.cycle(op, pins_lo=lvl)
+        if op:
+            rx.append(rd & 0xFF)
+    assert rx == data, f"rx={[hex(v) for v in rx]}"
+    _, status = await ls.cycle((RD_STATUS, 0, 0, 0))
+    assert status & 0x100, "framing error should raise IRQ"
+
+
+@cocotb.test()
+async def test_i2c_controller(dut):
+    ls = Lockstep(dut)
+    for stretch in (0, 25):
+        await ls.reset()
+        ls.idle = (0, 0b11)                         # SDA/SCL pulled up
+        await ls.load(0, prog("i2c_controller.asm"), clkdiv_int=2, set_base=12, set_count=2,
+                      out_base=12, out_count=1, in_base=12, side_base=13)
+        await ls.ctrl(0b0001, 0b0001)
+        tgt = I2CTarget(addr=0x50, stretch=stretch)
+        A = 0x50 << 1
+        words = [i2c_word(A, start=True), i2c_word(0x10), i2c_word(0xAB), i2c_word(0xCD, stop=True),
+                 i2c_word(A, start=True), i2c_word(0x10), i2c_word(A | 1, start=True),
+                 i2c_word(0xFF, ack_bit=0), i2c_word(0xFF, ack_bit=1, stop=True)]
+        pending, rx, uio_out, uio_oe, settle = list(words), [], 0, 0, None
+        for _ in range(30000):
+            sda, scl, uio_in = i2c_wired_and(uio_out, uio_oe, tgt)
+            tgt.step(sda, scl)
+            op = None
+            if pending and len(ls.model.eng[0].txf) < 4:
+                op = (WR_TXF, 0, 0, pending.pop(0))
+            elif ls.model.eng[0].rxf:
+                op = (RD_RXF, 0, 0, 0)
+            (_, uio_out, uio_oe), rd = await ls.cycle(op, 0, uio_in)
+            if op and op[0] == RD_RXF:
+                rx.append(rd & 0x1FF)
+            if settle is None and len(rx) == len(words):
+                settle = 300
+            if settle is not None:
+                settle -= 1
+                if settle == 0:
+                    break
+        acks = [w & 1 for w in rx]
+        assert acks[:7] == [0] * 7, f"stretch={stretch} acks={acks}"
+        assert [(w >> 1) & 0xFF for w in rx[7:]] == [0xAB, 0xCD], [hex(w) for w in rx]
+        assert tgt.mem[0x10:0x12] == bytes([0xAB, 0xCD])
+        assert tgt.log.count(("stop", None)) == 2
+        dut._log.info(f"I2C stretch={stretch}: write+read ok, {ls.ncycles} cycles lockstep")
 
 
 # ============================== constrained random ==============================

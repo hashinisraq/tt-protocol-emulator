@@ -7,7 +7,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from asm import assemble, AsmError          # noqa: E402
-from sim import Chip, WR_TXF, RD_RXF, RD_DBG  # noqa: E402
+from sim import Chip, WR_TXF, RD_RXF, RD_DBG, RD_STATUS  # noqa: E402
+from protocols import uart_wave, i2c_word, i2c_wired_and, I2CTarget  # noqa: E402
 
 PROG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "programs")
 
@@ -140,6 +141,90 @@ def test_clock_divider_fractional():
     for _ in range(1000):
         chip.step()
     assert (0 - chip.host(RD_DBG, 0, 1)) & 0xFFFF == 400   # 1000 / 2.5 ticks
+
+
+def test_uart_rx():
+    chip = Chip()
+    DIV = 4
+    chip.load(0, prog("uart_rx.asm"), clkdiv_int=DIV, in_base=0, jmp_pin=0, in_shr=1)
+    chip.enable(0b0001, restart=0b0001)
+    data = [0x55, 0xA3, 0x00, 0xFF, 0x81]
+    rx = []
+    for lvl in uart_wave(data, DIV * 8):
+        chip.step(ui_in=lvl << 3)                  # RX = engine pin 0 = ui[3]
+        while chip.eng[0].rxf:
+            rx.append(chip.host(RD_RXF, 0) & 0xFF)
+    assert rx == data, rx
+    assert chip.host(RD_STATUS) & 0x100 == 0       # no framing error
+
+
+def test_uart_rx_framing_error():
+    chip = Chip()
+    DIV = 4
+    chip.load(0, prog("uart_rx.asm"), clkdiv_int=DIV, in_base=0, jmp_pin=0, in_shr=1)
+    chip.enable(0b0001, restart=0b0001)
+    rx = []
+    for lvl in uart_wave([0x11, 0x22, 0x33], DIV * 8, gap=DIV * 8 * 3, bad_stop={1}):
+        chip.step(ui_in=lvl << 3)
+        while chip.eng[0].rxf:
+            rx.append(chip.host(RD_RXF, 0) & 0xFF)
+    assert rx == [0x11, 0x33], rx                  # bad frame dropped, next one recovered
+    assert chip.host(RD_STATUS) & 0x100            # IRQ flags the framing error
+
+
+I2C_CFG = dict(clkdiv_int=2, set_base=12, set_count=2, out_base=12, out_count=1,
+               in_base=12, side_base=13, out_shr=0, in_shr=0)
+
+
+def i2c_run(chip, tgt, words, max_cycles=20000):
+    """Run the I2C controller on engine 0 against tgt; returns RX words."""
+    pending, rx, settle = list(words), [], None
+    for _ in range(max_cycles):
+        _, uio_out, uio_oe = chip.outputs()
+        sda, scl, uio_in = i2c_wired_and(uio_out, uio_oe, tgt)
+        tgt.step(sda, scl)
+        if pending and len(chip.eng[0].txf) < 4:
+            chip.host(WR_TXF, 0, 0, pending.pop(0))
+        chip.step(uio_in=uio_in)
+        while chip.eng[0].rxf:
+            rx.append(chip.host(RD_RXF, 0) & 0x1FF)
+        if settle is None and not pending and len(rx) == len(words):
+            settle = 300                           # let STOP finish on the bus
+        if settle is not None:
+            settle -= 1
+            if settle == 0:
+                break
+    return rx
+
+
+def test_i2c_write_then_read():
+    for stretch in (0, 25):
+        chip = Chip()
+        chip.load(0, prog("i2c_controller.asm"), **I2C_CFG)
+        chip.enable(0b0001, restart=0b0001)
+        tgt = I2CTarget(addr=0x50, stretch=stretch)
+        A = 0x50 << 1
+        # write 0xAB, 0xCD to registers 0x10, 0x11
+        rx = i2c_run(chip, tgt, [i2c_word(A, start=True), i2c_word(0x10), i2c_word(0xAB),
+                                 i2c_word(0xCD, stop=True)])
+        assert [w & 1 for w in rx] == [0, 0, 0, 0], f"missing ACK: {rx}"
+        assert tgt.mem[0x10:0x12] == bytes([0xAB, 0xCD])
+        # set pointer, repeated START, read two bytes (ACK then NACK + STOP)
+        rx = i2c_run(chip, tgt, [i2c_word(A, start=True), i2c_word(0x10),
+                                 i2c_word(A | 1, start=True), i2c_word(0xFF, ack_bit=0),
+                                 i2c_word(0xFF, ack_bit=1, stop=True)])
+        assert [w & 1 for w in rx[:3]] == [0, 0, 0]
+        assert [(w >> 1) & 0xFF for w in rx[3:]] == [0xAB, 0xCD], [hex(w) for w in rx]
+        assert tgt.log.count(("start", None)) == 3 and tgt.log.count(("stop", None)) == 2
+
+
+def test_i2c_wrong_address_nack():
+    chip = Chip()
+    chip.load(0, prog("i2c_controller.asm"), **I2C_CFG)
+    chip.enable(0b0001, restart=0b0001)
+    tgt = I2CTarget(addr=0x50)
+    rx = i2c_run(chip, tgt, [i2c_word(0x42 << 1, start=True, stop=True)])
+    assert rx[0] & 1 == 1                          # NACK: nobody pulled SDA in the 9th bit
 
 
 if __name__ == "__main__":
