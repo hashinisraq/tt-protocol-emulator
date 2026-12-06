@@ -102,8 +102,8 @@ python3 model/asm.py programs/uart_tx.asm
 |---|---|
 | Process / area | IHP SG13CMOS5L, 8x4 tiles (about 1.0 mm²) |
 | Engines | 2 (4 exceeded 8x4 placement density, see [docs/isa.md §11](docs/isa.md)) |
-| Clock (sign-off) | 40 MHz, all corners (CLOCK_PERIOD 25 ns) |
-| Clock (measured at 60 MHz) | typical and fast corners met; slow corner (1.08 V, 125 °C) failed setup |
+| Clock (sign-off) | 30 MHz, all corners (CLOCK_PERIOD 33.333 ns) |
+| Fmax per corner (post-layout STA) | fast 95 MHz, typical 61 MHz, slow 38.6 MHz |
 | Post-layout utilisation | *pending* |
 
 ## Credits
