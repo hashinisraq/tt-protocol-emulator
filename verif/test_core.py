@@ -17,7 +17,9 @@ from cocotb.triggers import FallingEdge, ReadOnly, RisingEdge, Timer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "model"))
 from asm import assemble                                    # noqa: E402
-from protocols import uart_wave, i2c_word, i2c_wired_and, I2CTarget  # noqa: E402
+from protocols import (uart_wave, i2c_word, i2c_wired_and, I2CTarget,  # noqa: E402
+                       spi_word, SPITarget, JTAGTap, jtag_words, jtag_read_idcode_seq,
+                       ws2812_decode)
 from sim import (Chip, CFG_FIELDS, N_CFG_REGS, WR_IMEM, WR_CFG, WR_TXF,  # noqa: E402
                  RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG)
 
@@ -284,6 +286,84 @@ async def test_i2c_controller(dut):
         assert tgt.mem[0x10:0x12] == bytes([0xAB, 0xCD])
         assert tgt.log.count(("stop", None)) == 2
         dut._log.info(f"I2C stretch={stretch}: write+read ok, {ls.ncycles} cycles lockstep")
+
+
+# ============================== SPI modes + CS, JTAG, WS2812 ==============================
+async def run_device(ls, device_step, words, ncycles, eng=0, rx_mask=0xFFFF):
+    """Lockstep loop with a reference device: device_step(uo, uio_out, uio_oe) returns
+    (pins_lo, uio_in) for the next cycle. Streams words to TX, collects RX."""
+    pending, rx, uo, uio_out, uio_oe, samples = list(words), [], 0, 0, 0, []
+    for _ in range(ncycles):
+        pins_lo, uio_in = device_step(uo, uio_out, uio_oe)
+        op = None
+        if pending and len(ls.model.eng[eng].txf) < 4:
+            op = (WR_TXF, eng, 0, pending.pop(0))
+        elif ls.model.eng[eng].rxf:
+            op = (RD_RXF, eng, 0, 0)
+        (uo, uio_out, uio_oe), rd = await ls.cycle(op, pins_lo, uio_in)
+        samples.append(uo)
+        if op and op[0] == RD_RXF:
+            rx.append(rd & rx_mask)
+    return rx, samples
+
+
+@cocotb.test()
+async def test_spi_modes_with_cs(dut):
+    ls = Lockstep(dut)
+    for mode in range(4):
+        await ls.reset()
+        await ls.load(0, prog(f"spi_mode{mode}_cs.asm"), clkdiv_int=4, side_base=6, out_base=7,
+                      out_count=1, in_base=0, set_base=8, set_count=1)
+        await ls.ctrl(0b0001, 0b0001)
+        tgt = SPITarget(mode, [0xAA, 0xC2, 0x28, 0x55, 0x66])
+
+        def dev(uo, _uio_out, _uio_oe, tgt=tgt):
+            tgt.step((uo >> 3) & 1, (uo >> 1) & 1, (uo >> 2) & 1)
+            return tgt.miso, 0
+
+        words = [spi_word(0x9F), spi_word(0x00), spi_word(0x00, last=True),
+                 spi_word(0x03), spi_word(0x10, last=True)]
+        rx, samples = await run_device(ls, dev, words, 2500, rx_mask=0xFF)
+        assert [t for t in tgt.transactions if t] == [[0x9F, 0, 0], [0x03, 0x10]], f"mode {mode}"
+        assert rx == [0xAA, 0xC2, 0x28, 0x55, 0x66], f"mode {mode}: {[hex(v) for v in rx]}"
+        assert (samples[-1] >> 1) & 1 == mode >> 1 and (samples[-1] >> 3) & 1 == 1
+        dut._log.info(f"SPI mode {mode} + CS ok")
+
+
+@cocotb.test()
+async def test_jtag_idcode(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    await ls.load(0, prog("jtag.asm"), clkdiv_int=2, side_base=6, out_base=7, out_count=2,
+                  in_base=0, out_shr=1, in_shr=1, autopull=1, autopush=1,
+                  pull_thresh=16, push_thresh=16)
+    await ls.ctrl(0b0001, 0b0001)
+    tap = JTAGTap(idcode=0x1BA01477)
+
+    def dev(uo, _o, _e):
+        tap.step((uo >> 1) & 1, (uo >> 3) & 1, (uo >> 2) & 1)
+        return tap.tdo, 0
+
+    seq, first = jtag_read_idcode_seq()
+    words, nclk = jtag_words(seq)
+    rx, _ = await run_device(ls, dev, words, nclk * 10 + 200)
+    tdo = [(w >> k) & 1 for w in rx for k in range(16)]
+    idcode = sum(b << k for k, b in enumerate(tdo[first:first + 32]))
+    assert idcode == 0x1BA01477, f"IDCODE {idcode:#010x}"
+    assert tap.state == "RTI"
+
+
+@cocotb.test()
+async def test_ws2812(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    await ls.load(0, prog("ws2812.asm"), clkdiv_int=7, clkdiv_frac=128, side_base=6,
+                  autopull=1, pull_thresh=8)
+    await ls.ctrl(0b0001, 0b0001)
+    grb = [0xFF, 0x00, 0x80, 0x01, 0x7E, 0xA5]
+    _, samples = await run_device(ls, lambda *a: (0, 0), [b << 8 for b in grb],
+                                  len(grb) * 8 * 75 + 400)
+    assert ws2812_decode([(u >> 1) & 1 for u in samples], 7.5) == grb
 
 
 # ============================== constrained random ==============================

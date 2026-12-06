@@ -119,3 +119,151 @@ class I2CTarget:
                     self.ptr = (self.ptr + 1) & 0xFF
                     self.tx, self.bitcnt = self.mem[self.ptr], 0
                     self.sda_low = not (self.tx >> 7) & 1
+
+
+# ------------------------------------------------------------------ SPI (any mode)
+def spi_word(byte, last=False):
+    """TX word for programs/spi_modeN_cs.asm."""
+    return ((byte & 0xFF) << 8) | int(last)
+
+
+class SPITarget:
+    """Behavioral SPI target, modes 0-3, MSB first. Replies with `replies` bytes in order;
+    records received bytes per CS-low transaction."""
+
+    def __init__(self, mode, replies):
+        self.cpol, self.cpha = mode >> 1, mode & 1
+        self.replies = list(replies)
+        self.miso = 0
+        self.transactions = []          # list of lists of received bytes
+        # The CS pin is low from chip reset until the program's first `set pins, 1`;
+        # a real device sees that as its power-up state, not a falling edge.
+        self.prev_cs, self.prev_sck = 0, self.cpol
+        self.bits = self.rx = self.tx = 0
+        self.ready = False              # next reply byte already loaded
+
+    def _next_tx(self):
+        self.tx = self.replies.pop(0) if self.replies else 0
+        self.ready = True
+
+    def step(self, cs, sck, mosi):
+        if self.prev_cs and not cs:                 # CS falls: new transaction
+            self.transactions.append([])
+            self.bits, self.rx = 0, 0
+            if not self.ready:
+                self._next_tx()
+            if self.cpha == 0:
+                self.miso = (self.tx >> 7) & 1
+        elif not cs and sck != self.prev_sck:
+            leading = (sck != self.cpol)
+            if leading == (self.cpha == 0):         # sample edge
+                self.ready = False                  # current reply byte is in use
+                self.rx = ((self.rx << 1) | mosi) & 0xFF
+                self.bits += 1
+                if self.bits == 8:
+                    self.transactions[-1].append(self.rx)
+                    self.bits, self.rx = 0, 0
+                    self._next_tx()
+            else:                                   # launch edge
+                if self.cpha == 0:                  # trailing edge: next bit
+                    self.miso = (self.tx >> (7 - self.bits)) & 1
+                else:                               # leading edge: current bit
+                    self.miso = (self.tx >> (7 - self.bits)) & 1
+        self.prev_cs, self.prev_sck = cs, sck
+
+
+# ------------------------------------------------------------------ JTAG
+TAP_NEXT = {  # state: (next if TMS=0, next if TMS=1)
+    "TLR": ("RTI", "TLR"), "RTI": ("RTI", "SELDR"),
+    "SELDR": ("CAPDR", "SELIR"), "CAPDR": ("SHDR", "EX1DR"), "SHDR": ("SHDR", "EX1DR"),
+    "EX1DR": ("PAUSEDR", "UPDR"), "PAUSEDR": ("PAUSEDR", "EX2DR"), "EX2DR": ("SHDR", "UPDR"),
+    "UPDR": ("RTI", "SELDR"),
+    "SELIR": ("CAPIR", "TLR"), "CAPIR": ("SHIR", "EX1IR"), "SHIR": ("SHIR", "EX1IR"),
+    "EX1IR": ("PAUSEIR", "UPIR"), "PAUSEIR": ("PAUSEIR", "EX2IR"), "EX2IR": ("SHIR", "UPIR"),
+    "UPIR": ("RTI", "SELDR"),
+}
+
+
+class JTAGTap:
+    """IEEE 1149.1 TAP with a 4-bit IR: IDCODE (0b1110, selected at reset) and BYPASS (0b1111)."""
+
+    def __init__(self, idcode=0x1BA01477):
+        self.idcode = idcode
+        self.state = "TLR"
+        self.ir, self.ir_sr, self.dr_sr, self.dr_len = 0b1110, 0, 0, 32
+        self.tdo = 1
+        self.prev_tck = 0
+        self.states_seen = []
+
+    def step(self, tck, tms, tdi):
+        if tck and not self.prev_tck:                       # rising edge: sample
+            s = self.state
+            if s == "CAPDR":
+                if self.ir == 0b1110:
+                    self.dr_sr, self.dr_len = self.idcode, 32
+                else:
+                    self.dr_sr, self.dr_len = 0, 1
+            elif s == "SHDR":
+                self.dr_sr = (self.dr_sr >> 1) | (tdi << (self.dr_len - 1))
+            elif s == "CAPIR":
+                self.ir_sr = 0b0001
+            elif s == "SHIR":
+                self.ir_sr = (self.ir_sr >> 1) | (tdi << 3)
+            elif s == "UPIR":
+                pass
+            self.state = TAP_NEXT[s][tms]
+            if self.state == "TLR":
+                self.ir = 0b1110
+            if s == "EX1IR" and self.state == "UPIR" or s == "EX2IR" and self.state == "UPIR":
+                self.ir = self.ir_sr
+            self.states_seen.append(self.state)
+        elif not tck and self.prev_tck:                     # falling edge: drive TDO
+            if self.state == "SHDR":
+                self.tdo = self.dr_sr & 1
+            elif self.state == "SHIR":
+                self.tdo = self.ir_sr & 1
+            else:
+                self.tdo = 1
+        self.prev_tck = tck
+
+
+def jtag_words(tms_tdi):
+    """Pack [(tms, tdi), ...] into TX words for programs/jtag.asm (8 TCK cycles per word)."""
+    seq = list(tms_tdi)
+    while len(seq) % 16:                                   # pad to whole RX words (RTI idle)
+        seq.append((0, 0))
+    words = []
+    for i in range(0, len(seq), 8):
+        w = 0
+        for k, (tms, tdi) in enumerate(seq[i:i + 8]):
+            w |= (tdi & 1) << (2 * k) | (tms & 1) << (2 * k + 1)
+        words.append(w)
+    return words, len(seq)
+
+
+def jtag_read_idcode_seq():
+    """TLR -> RTI -> Shift-DR, shift 32 bits, -> RTI. Returns (seq, first TDO index)."""
+    seq = [(1, 0)] * 5 + [(0, 0), (1, 0), (0, 0), (0, 0)]   # TLR, RTI, SELDR, CAPDR, SHDR
+    first = len(seq)
+    seq += [(0, 0)] * 31 + [(1, 0)]                          # 32 shifts, last -> EX1DR
+    seq += [(1, 0), (0, 0)]                                  # UPDR, RTI
+    return seq, first
+
+
+# ------------------------------------------------------------------ WS2812
+def ws2812_decode(samples, tick):
+    """Decode a WS2812 data line sampled once per clock; tick = clocks per 1/8 MHz tick.
+    '1' = 7 ticks high, '0' = 2 ticks high. Returns bytes (MSB first)."""
+    bits, i, n = [], 0, len(samples)
+    while i < n:
+        if samples[i] == 1:
+            j = i
+            while j < n and samples[j] == 1:
+                j += 1
+            high = (j - i) / tick
+            assert 1.5 <= high <= 2.5 or 6.5 <= high <= 7.5, f"bad high pulse {high} ticks"
+            bits.append(1 if high > 4.5 else 0)
+            i = j
+        else:
+            i += 1
+    return [sum(b << (7 - k) for k, b in enumerate(bits[p:p + 8])) for p in range(0, len(bits) - 7, 8)]

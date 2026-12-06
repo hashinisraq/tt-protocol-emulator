@@ -284,6 +284,39 @@ Verified against two independent targets:
 
 ---
 
+### 10.5 SPI controller, modes 0–3, with chip select — `programs/spi_mode{0..3}_cs.asm`
+
+12 instructions; the four files differ only in side-set (SCK) levels. TX word:
+`[15:8]` byte, `[0]` = last byte (raise CS after it). RX word: `[7:0]` byte received.
+SCK = tick_rate / 4, SCK returns to its CPOL idle level between bytes.
+
+### 10.6 JTAG — `programs/jtag.asm` (2 instructions)
+
+Generic TMS/TDI/TDO shifter: each TX word = 8 TCK cycles (`bit 2k` = TDI, `bit 2k+1` =
+TMS), each RX word = 16 TDO samples. The host builds TAP state moves in software.
+Verified by reading the IDCODE of an IEEE 1149.1 TAP model (all 16 states).
+This is a protocol the hardware was **not** designed for: it reuses the same
+OUT/IN/side-set mechanics as SPI.
+
+### 10.7 WS2812 / NeoPixel — `programs/ws2812.asm` (4 instructions)
+
+800 kHz single-wire LED protocol: bit = 10 ticks ('1' = 7 high, '0' = 2 high) at
+8 MHz ticks, i.e. CLKDIV = 7.5 at 60 MHz (fractional divider). One TX word per color
+byte; an empty FIFO holds the line low, which latches the LEDs.
+
+### 10.8 Protocol coverage summary
+
+| Protocol | Program | Instr. | Verified against |
+|---|---|---|---|
+| UART TX 8N1 | uart_tx.asm | 4 | reference decoder (model, lockstep, full chip over SPI) |
+| UART RX 8N1 | uart_rx.asm | 10 | waveform generator incl. framing error |
+| SPI mode 0 streaming | spi_mode0.asm | 2 | loopback (model, lockstep, full chip) |
+| SPI modes 0–3 + CS | spi_modeN_cs.asm | 12 | behavioral SPI target, all 4 modes |
+| I2C controller | i2c_controller.asm | 23 | behavioral target (stretching) + third-party RTL `i2cSlave` |
+| JTAG | jtag.asm | 2 | IEEE 1149.1 TAP model (IDCODE read) |
+| WS2812 | ws2812.asm | 4 | pulse-width decoder |
+| CRC-8/16 streaming | crc_stream.asm | 4 | CRC-8/SMBUS check value 0xF4 |
+
 ## 11. Area
 
 Measured (Yosys + IHP sg13g2 typical library, flop-based IMEM):

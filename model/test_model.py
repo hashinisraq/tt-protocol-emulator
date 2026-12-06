@@ -8,7 +8,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from asm import assemble, AsmError          # noqa: E402
 from sim import Chip, WR_TXF, RD_RXF, RD_DBG, RD_STATUS  # noqa: E402
-from protocols import uart_wave, i2c_word, i2c_wired_and, I2CTarget  # noqa: E402
+from protocols import (uart_wave, i2c_word, i2c_wired_and, I2CTarget,  # noqa: E402
+                       spi_word, SPITarget, JTAGTap, jtag_words, jtag_read_idcode_seq,
+                       ws2812_decode)
 
 PROG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "programs")
 
@@ -225,6 +227,78 @@ def test_i2c_wrong_address_nack():
     tgt = I2CTarget(addr=0x50)
     rx = i2c_run(chip, tgt, [i2c_word(0x42 << 1, start=True, stop=True)])
     assert rx[0] & 1 == 1                          # NACK: nobody pulled SDA in the 9th bit
+
+
+SPI_CFG = dict(clkdiv_int=4, side_base=6, out_base=7, out_count=1, in_base=0,
+               set_base=8, set_count=1, out_shr=0, in_shr=0)
+
+
+def test_spi_modes_with_cs():
+    for mode in range(4):
+        chip = Chip()
+        chip.load(0, prog(f"spi_mode{mode}_cs.asm"), **SPI_CFG)
+        chip.enable(0b0001, restart=0b0001)
+        replies = [0xAA, 0xC2, 0x28, 0x55, 0x66]
+        tgt = SPITarget(mode, replies)
+        words = [spi_word(0x9F), spi_word(0x00), spi_word(0x00, last=True),
+                 spi_word(0x03), spi_word(0x10, last=True)]
+        pending, rx = list(words), []
+        for _ in range(3000):
+            uo, _, _ = chip.outputs()
+            tgt.step((uo >> 3) & 1, (uo >> 1) & 1, (uo >> 2) & 1)   # CS, SCK, MOSI
+            if pending and len(chip.eng[0].txf) < 4:
+                chip.host(WR_TXF, 0, 0, pending.pop(0))
+            chip.step(ui_in=tgt.miso << 3)
+            while chip.eng[0].rxf:
+                rx.append(chip.host(RD_RXF, 0) & 0xFF)
+        sck_idle = (chip.outputs()[0] >> 1) & 1
+        assert sck_idle == mode >> 1, f"mode {mode}: SCK idles at {sck_idle}"
+        assert (chip.outputs()[0] >> 3) & 1 == 1, f"mode {mode}: CS not released"
+        txs = [t for t in tgt.transactions if t]
+        assert txs == [[0x9F, 0x00, 0x00], [0x03, 0x10]], f"mode {mode}: target got {txs}"
+        assert rx == [0xAA, 0xC2, 0x28, 0x55, 0x66], f"mode {mode}: rx {[hex(v) for v in rx]}"
+
+
+JTAG_CFG = dict(clkdiv_int=2, side_base=6, out_base=7, out_count=2, in_base=0,
+                out_shr=1, in_shr=1, autopull=1, autopush=1, pull_thresh=16, push_thresh=16)
+
+
+def test_jtag_idcode():
+    chip = Chip()
+    chip.load(0, prog("jtag.asm"), **JTAG_CFG)
+    chip.enable(0b0001, restart=0b0001)
+    tap = JTAGTap(idcode=0x1BA01477)
+    seq, first = jtag_read_idcode_seq()
+    words, nclk = jtag_words(seq)
+    pending, rx = list(words), []
+    for _ in range(nclk * 10 + 200):
+        uo, _, _ = chip.outputs()
+        tap.step((uo >> 1) & 1, (uo >> 3) & 1, (uo >> 2) & 1)        # TCK, TMS, TDI
+        if pending and len(chip.eng[0].txf) < 4:
+            chip.host(WR_TXF, 0, 0, pending.pop(0))
+        chip.step(ui_in=tap.tdo << 3)
+        while chip.eng[0].rxf:
+            rx.append(chip.host(RD_RXF, 0))
+    tdo = [(w >> k) & 1 for w in rx for k in range(16)]
+    idcode = sum(b << k for k, b in enumerate(tdo[first:first + 32]))
+    assert idcode == 0x1BA01477, f"IDCODE {idcode:#010x}"
+    assert tap.state == "RTI"
+
+
+def test_ws2812():
+    chip = Chip()
+    chip.load(0, prog("ws2812.asm"), clkdiv_int=7, clkdiv_frac=128, side_base=6,
+              out_shr=0, autopull=1, pull_thresh=8)               # 60 MHz / 7.5 = 8 MHz ticks
+    chip.enable(0b0001, restart=0b0001)
+    grb = [0xFF, 0x00, 0x80, 0x01, 0x7E, 0xA5]                     # two LEDs
+    pending, samples = list(grb), []
+    for _ in range(len(grb) * 8 * 75 + 400):
+        if pending and len(chip.eng[0].txf) < 4:
+            chip.host(WR_TXF, 0, 0, pending.pop(0) << 8)
+        uo, _, _ = chip.step()
+        samples.append((uo >> 1) & 1)
+    assert ws2812_decode(samples, 7.5) == grb
+    assert samples[-300:] == [0] * 300                             # line low = latch
 
 
 if __name__ == "__main__":

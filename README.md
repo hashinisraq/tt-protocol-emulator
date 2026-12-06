@@ -1,42 +1,113 @@
 ![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
 
-# Tiny Tapeout Verilog Project Template
+# Programmable Protocol Emulator ASIC
 
-- [Read the documentation for project](docs/info.md)
+An open-source, general-purpose **protocol emulator** for the
+[Jane Street protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/),
+built on [Tiny Tapeout](https://tinytapeout.com) (IHP 130 nm CMOS5L, 8x4 tiles).
 
-## What is Tiny Tapeout?
+Instead of hardwired UART/SPI/I2C blocks, the chip contains small **programmable pin
+engines**. Each protocol is a short program (2–23 instructions) loaded by a host over
+SPI — so new protocols can be added **after fabrication**.
 
-Tiny Tapeout is an educational project that aims to make it easier and cheaper than ever to get your digital and analog designs manufactured on a real chip.
+- **2 engines** running independently, cycle-exact timing (1 instruction per tick)
+- 16-bit custom ISA: 8 opcodes (`JMP WAIT IN OUT PUSH/PULL MOV SET SYS`), side-set + delay
+- Per-engine fractional clock divider, 4-deep TX/RX FIFOs, autopull/autopush
+- Hardware **CRC unit** (configurable polynomial/width) and cross-engine flags
+- Debug port: host can single-step, force-execute instructions and read PC/X/Y/OSR/ISR/CRC
+- Host interface: SPI target (mode 0), 32-bit frames; every frame also returns status
 
-To learn more and get started, visit https://tinytapeout.com.
+Full specification: [docs/isa.md](docs/isa.md)
 
-## Set up your Verilog project
+## Supported protocols
 
-1. Add your Verilog files to the `src` folder.
-2. Edit the [info.yaml](info.yaml) and update information about your project, paying special attention to the `source_files` and `top_module` properties. If you are upgrading an existing Tiny Tapeout project, check out our [online info.yaml migration tool](https://tinytapeout.github.io/tt-yaml-upgrade-tool/).
-3. Edit [docs/info.md](docs/info.md) and add a description of your project.
-4. Adapt the testbench to your design. See [test/README.md](test/README.md) for more information.
+| Protocol | Program | Instructions | Verified against |
+|---|---|---|---|
+| UART TX 8N1 | [uart_tx.asm](programs/uart_tx.asm) | 4 | independent decoder (model, RTL lockstep, full chip over SPI) |
+| UART RX 8N1 | [uart_rx.asm](programs/uart_rx.asm) | 10 | waveform generator, incl. framing-error recovery |
+| SPI mode 0, streaming | [spi_mode0.asm](programs/spi_mode0.asm) | 2 | loopback (model, lockstep, full chip) |
+| SPI modes 0–3 + chip select | [spi_mode{0..3}_cs.asm](programs/) | 12 | behavioral SPI target, all four modes |
+| I2C controller | [i2c_controller.asm](programs/i2c_controller.asm) | 23 | behavioral target with clock stretching **and** third-party RTL target (OpenCores `i2cSlave`) |
+| JTAG | [jtag.asm](programs/jtag.asm) | 2 | IEEE 1149.1 TAP model (IDCODE read) |
+| WS2812 / NeoPixel | [ws2812.asm](programs/ws2812.asm) | 4 | pulse-width decoder (800 kHz, fractional divider) |
+| CRC-8/16 streaming | [crc_stream.asm](programs/crc_stream.asm) | 4 | CRC-8/SMBUS check value |
 
-The GitHub action will automatically build the ASIC files using [LibreLane](https://www.zerotoasiccourse.com/terminology/librelane/).
+JTAG and WS2812 are protocols the hardware was **not** designed for — they reuse the
+same OUT/IN/side-set mechanics.
 
-## Enable GitHub actions to build the results page
+## Pinout
 
-- [Enabling GitHub Pages](https://tinytapeout.com/faq/#my-github-action-is-failing-on-the-pages-part)
+| Pin | Function |
+|---|---|
+| `ui[0]` / `ui[1]` / `ui[2]` | host SPI SCK / CS_N / MOSI |
+| `uo[7]` | host SPI MISO |
+| `ui[7:3]` | engine pins 0–4 (inputs) |
+| `uo[6:0]` | engine pins 5–11 (outputs) |
+| `uio[7:0]` | engine pins 12–19 (bidirectional, open-drain capable) |
 
-## Resources
+## Repository layout
 
-- [FAQ](https://tinytapeout.com/faq/)
-- [Digital design lessons](https://tinytapeout.com/digital_design/)
-- [Learn how semiconductors work](https://tinytapeout.com/siliwiz/)
-- [Join the community](https://tinytapeout.com/discord)
-- [Build your design locally](https://www.tinytapeout.com/guides/local-hardening/)
+| Path | Contents |
+|---|---|
+| `src/` | RTL: `project.v` (top), `pe_host_spi.v`, `pe_core.v`, `pe_engine.v` |
+| `programs/` | protocol programs (assembly) |
+| `model/` | `asm.py` assembler, `sim.py` cycle-accurate golden model, `protocols.py` reference devices, model tests |
+| `verif/` | lockstep RTL-vs-model testbench (cocotb), `i2c_rtl/` third-party RTL target test |
+| `test/` | Tiny Tapeout full-chip tests over SPI (also run as gate-level tests) |
+| `docs/` | `isa.md` specification, `info.md` datasheet page |
 
-## What next?
+## Verification
 
-- [Submit your design to the next shuttle](https://app.tinytapeout.com/).
-- Edit [this README](README.md) and explain your design, how it works, and how to test it.
-- Share your project on your social network of choice:
-  - LinkedIn [#tinytapeout](https://www.linkedin.com/search/results/content/?keywords=%23tinytapeout) [@TinyTapeout](https://www.linkedin.com/company/100708654/)
-  - Mastodon [#tinytapeout](https://chaos.social/tags/tinytapeout) [@matthewvenn](https://chaos.social/@matthewvenn)
-  - X (formerly Twitter) [#tinytapeout](https://twitter.com/hashtag/tinytapeout) [@tinytapeout](https://twitter.com/tinytapeout)
-  - Bluesky [@tinytapeout.com](https://bsky.app/profile/tinytapeout.com)
+The RTL is checked **cycle by cycle** against a Python golden model (`model/sim.py`):
+every clock compares pins, flags, host read data and every engine register.
+
+- **Directed lockstep tests**: all protocols above, CRC, flags, host STEP/EXEC
+- **Constrained-random lockstep**: random programs, configs, pin activity and host
+  traffic on all engines (100 seeds × 4,000 cycles, 0 mismatches)
+- **Independent reference devices** in `model/protocols.py` (not derived from the model)
+- **Third-party RTL**: I2C program vs OpenCores `i2cSlave`, loaded over host SPI
+- **Full chip over SPI**, also run on the gate-level netlist in the GDS workflow
+- Verilator `-Wall` lint clean; no inferred latches
+
+Spec ambiguities found by lockstep testing (forced-exec timing, output sampling,
+bit-count clamping) were fixed in both model and RTL and are documented in the spec.
+
+## How to run
+
+Requires Python 3.9+, Icarus Verilog and cocotb (Linux or WSL).
+
+```bash
+# golden model + assembler self-tests
+cd model && python3 test_model.py
+
+# RTL vs model lockstep (all tests, or a longer random run)
+cd verif && make
+make TESTCASE=test_random_lockstep SEEDS=100 CYCLES=4000
+
+# full chip over host SPI
+cd test && make
+
+# I2C program vs third-party RTL target
+cd verif/i2c_rtl && make
+
+# assemble a program
+python3 model/asm.py programs/uart_tx.asm
+```
+
+## Implementation results
+
+| Item | Value |
+|---|---|
+| Process / area | IHP SG13CMOS5L, 8x4 tiles (≈1.0 mm²) |
+| Engines | 2 (4 exceeded 8x4 placement density — see [docs/isa.md §11](docs/isa.md)) |
+| Clock target | 60 MHz (pre-layout logic delay 10.3 ns typical) |
+| Post-layout timing / utilisation | *pending GDS run* |
+
+## Credits
+
+- Built with the [Tiny Tapeout](https://tinytapeout.com) IHP Verilog template and LibreLane flow.
+- `verif/third_party/i2cSlave`: OpenCores I2C slave by Steve Fielding (LGPL-2.1), used
+  only as a test device.
+- Architecture inspired by RP2040 PIO and TI PRU (see the competition brief).
+
+Author: Hashin Israq — Apache-2.0 (except third-party files, see their headers).
