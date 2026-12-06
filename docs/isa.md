@@ -123,7 +123,7 @@ STATUS = all ones if TX FIFO empty, else zeros.
 | 000 | `flag set n` | FLAGS[n] = 1 |
 | 001 | `flag clr n` | FLAGS[n] = 0 |
 | 010 | `crc reset` | CRC = CRC_INIT |
-| 011 | `crc on` | CRC snoops shifted bits (OUT or IN, per CRC_CFG) |
+| 011 | `crc on` | CRC snoops shifted bits (OUT or IN, per CRC_CFG) — see §6 CRC pipeline |
 | 100 | `crc off` | stop snooping |
 | 101 | `irq` | set host-visible IRQ bit for this engine |
 | 110–111 | — | reserved |
@@ -157,6 +157,11 @@ Assembler syntax: `OUT pins, 1  side 0 [3]`
 - **Autopull/autopush**: when enabled, OSR refills / ISR flushes automatically at threshold.
 - Pin conflicts: if two engines drive the same pin, the higher-numbered engine wins.
 - Inputs pass through a 2-flop synchronizer (2-cycle latency, documented in timing).
+- **CRC pipeline**: bits fed by an OUT/IN are absorbed into the CRC on the **next
+  clock**. An instruction that reads CRC (`MOV`/`IN` from CRC) sees the value before
+  that clock's update, so at CLKDIV=1 leave one instruction between the last feeding
+  instruction and the CRC read. `crc reset` / `MOV crc, …` override a pending update.
+  (Removes the 16-step CRC chain from the execute critical path.)
 
 ---
 
@@ -290,7 +295,20 @@ If over budget: drop to 2 engines, or move IMEM to an IHP SRAM macro.
 
 ---
 
-## 12. Open decisions
+## 12. Timing
+
+Clock target 60 MHz (16.67 ns; the demo board's RP2350 can supply 60 or 40 MHz).
+Pre-layout estimate, IHP sg13g2 libraries, logic only (no wires):
+
+| Corner | Before optimization | After | Fix |
+|---|---|---|---|
+| typ 1.20 V 25 °C | 28.5 ns | 10.3 ns | left-aligned CRC, CRC stream taken from OSR, CRC pipelined one clock, end-select instead of per-step mux |
+| slow 1.08 V 125 °C | 45.4 ns | 16.7 ns | (same) |
+
+Expected: 60 MHz at typical conditions; 40 MHz guaranteed across corners.
+Post-layout numbers come from the LibreLane STA reports (to be filled in).
+
+## 13. Open decisions
 
 1. Engines: 2 on silicon (4 did not fit at 60% placement density).
 2. Data width: 16 bits (chosen for area) vs 32.

@@ -27,13 +27,14 @@ READS = (RD_RXF, RD_STATUS, RD_DBG)
 # dbg port layout (see pe_engine.v)
 DBG_FIELDS = [("pc", 0, 5), ("x", 5, 16), ("y", 21, 16), ("osr", 37, 16), ("isr", 53, 16),
               ("osr_cnt", 69, 5), ("isr_cnt", 74, 5), ("delay", 79, 5), ("crc", 84, 16),
-              ("crc_on", 100, 1), ("tx_cnt", 101, 3), ("rx_cnt", 104, 3)]
+              ("crc_on", 100, 1), ("tx_cnt", 101, 3), ("rx_cnt", 104, 3), ("crc_val", 107, 16)]
 
 
 def model_fields(e):
     return {"pc": e.pc, "x": e.x, "y": e.y, "osr": e.osr, "isr": e.isr,
             "osr_cnt": e.osr_cnt, "isr_cnt": e.isr_cnt, "delay": e.delay, "crc": e.crc,
-            "crc_on": int(e.crc_on), "tx_cnt": len(e.txf), "rx_cnt": len(e.rxf)}
+            "crc_on": int(e.crc_on), "tx_cnt": len(e.txf), "rx_cnt": len(e.rxf),
+            "crc_val": e.crc_value()}
 
 
 def prog(name):

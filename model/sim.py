@@ -12,6 +12,8 @@ Timing rules modelled here (RTL must follow):
     if engines write the same flag in one cycle, the higher engine index wins.
   * Pin conflicts: the highest engine index that has ever driven a pin owns it.
   * Pin-write counts (OUT_COUNT, SET_COUNT, SIDE_COUNT) and CRC_WIDTH clamp to 16.
+  * CRC is pipelined: bits fed by an instruction are absorbed on the NEXT clock;
+    an instruction reading CRC sees the value before that clock's update.
   * Host transactions (one per cycle, see Chip.cycle):
       - reads (RD_RXF, RD_STATUS, RD_DBG) sample state BEFORE the clock edge,
         and an RD_RXF pop frees FIFO space for an engine push in the same cycle;
@@ -70,6 +72,8 @@ class Engine:
         self.delay = 0
         self.acc = 0
         self.crc, self.crc_on = 0, False
+        self.crc_pend = None                  # bits fed by the previous clock's instruction
+        self.crc_read = 0                     # CRC value instructions see this clock
         self.irq = False
         self.txf.clear()
         self.rxf.clear()
@@ -105,12 +109,19 @@ class Engine:
             v |= self.chip.pin_in((base + i) % NPINS) << i
         return v
 
+    # CRC is stored LEFT-aligned (MSB at bit 15) so the hardware update is a
+    # plain shift/XOR per bit. crc_value() is the right-aligned value software sees.
+    def crc_align(self, v):
+        return ((v & self.crc_mask) << (16 - self.crc_width)) & MASK16
+
+    def crc_value(self, raw=None):
+        return (self.crc if raw is None else raw) >> (16 - self.crc_width)
+
     def crc_feed(self, bit):
-        w = self.crc_width
-        top = (self.crc >> (w - 1)) & 1
-        self.crc = (self.crc << 1) & self.crc_mask
+        top = (self.crc >> 15) & 1
+        self.crc = (self.crc << 1) & MASK16
         if top ^ bit:
-            self.crc ^= self.f("crc_poly") & self.crc_mask
+            self.crc ^= self.crc_align(self.f("crc_poly"))
 
     def shift_out(self, n):
         mask = (1 << n) - 1
@@ -124,8 +135,7 @@ class Engine:
             wire = [(data >> (n - 1 - i)) & 1 for i in range(n)]
         self.osr_cnt = min(16, self.osr_cnt + n)
         if self.crc_on and not self.f("crc_snoop_in"):
-            for b in wire:
-                self.crc_feed(b)
+            self.crc_pend = wire
         return data
 
     def shift_in(self, v, n):
@@ -136,11 +146,17 @@ class Engine:
             self.isr = ((self.isr << n) | v) & MASK16
         self.isr_cnt = min(16, self.isr_cnt + n)
         if self.crc_on and self.f("crc_snoop_in"):
-            for i in range(n):
-                self.crc_feed((v >> i) & 1)
+            self.crc_pend = [(v >> i) & 1 for i in range(n)]
 
     # ---------- clocking ----------
     def clock(self):
+        # CRC pipeline: instructions this clock read the pre-update value; bits fed
+        # by the previous clock's instruction are absorbed now; reset/MOV override.
+        self.crc_read = self.crc
+        pend, self.crc_pend = self.crc_pend, None
+        if pend:
+            for b in pend:
+                self.crc_feed(b)
         if self.pending is not None:          # host EXEC/STEP (engine must be disabled)
             kind, instr = self.pending
             self.pending = None
@@ -225,7 +241,7 @@ class Engine:
             if will_push and len(self.rxf) >= FIFO_DEPTH:
                 return True, None
             v = [self.read_pins(self.f("in_base"), n), self.x, self.y, 0,
-                 self.isr, self.osr, self.crc, 0][src]
+                 self.isr, self.osr, self.crc_value(self.crc_read), 0][src]
             self.shift_in(v, n)
             if will_push:
                 self.rxf.append(self.isr)
@@ -278,7 +294,7 @@ class Engine:
         if op == 5:                                            # MOV
             dst, mop, src = args >> 5, (args >> 3) & 3, args & 7
             v = [self.read_pins(self.f("in_base"), 16), self.x, self.y, 0,
-                 0 if self.txf else MASK16, self.isr, self.osr, self.crc][src]
+                 0 if self.txf else MASK16, self.isr, self.osr, self.crc_value(self.crc_read)][src]
             if mop == 1:
                 v = ~v & MASK16
             elif mop == 2:
@@ -292,7 +308,7 @@ class Engine:
             elif dst == 3:
                 chip.drive(self.idx, self.f("out_base"), self.f("out_count"), v, dirs=True)
             elif dst == 4:
-                self.crc = v & self.crc_mask
+                self.crc = self.crc_align(v)
             elif dst == 5:
                 return False, v & 31
             elif dst == 6:
@@ -320,7 +336,7 @@ class Engine:
         elif sub == 1:
             chip.flag_write(idx, 0)
         elif sub == 2:
-            self.crc = self.f("crc_init") & self.crc_mask
+            self.crc = self.crc_align(self.f("crc_init"))
         elif sub == 3:
             self.crc_on = True
         elif sub == 4:
@@ -450,7 +466,7 @@ class Chip:
         elif cmd == STEP:
             e.pending = ("step", 0)
         elif cmd == RD_DBG:
-            return [e.pc, e.x, e.y, e.osr, e.isr, e.crc, self.flags_q, 0][addr & 7]
+            return [e.pc, e.x, e.y, e.osr, e.isr, e.crc_value(), self.flags_q, 0][addr & 7]
         return 0
 
     # ---------- convenience (built on host commands only) ----------

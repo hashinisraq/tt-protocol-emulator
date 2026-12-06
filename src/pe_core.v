@@ -161,7 +161,7 @@ module pe_core #(
             3'd2: h_rdata = dsel[36:21];            // Y
             3'd3: h_rdata = dsel[52:37];            // OSR
             3'd4: h_rdata = dsel[68:53];            // ISR
-            3'd5: h_rdata = dsel[99:84];            // CRC
+            3'd5: h_rdata = dsel[122:107];          // CRC (right-aligned value)
             3'd6: h_rdata = {8'h0, flags_q};        // FLAGS
             default: h_rdata = 16'h0;
           endcase
@@ -172,6 +172,6 @@ module pe_core #(
   end
 
   wire _unused = &{1'b0, pin_oe[11:0], pin_val[4:0], h_addr[7:5],
-                   dsel[127:100], dsel[83:69]};
+                   dsel[127:123], dsel[106:69]};
 
 endmodule

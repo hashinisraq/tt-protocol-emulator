@@ -118,25 +118,28 @@ module pe_engine (
     end
   endfunction
 
+  // CRC is stored LEFT-aligned (MSB at bit 15). All 16 bit-steps are computed
+  // unconditionally and the result after `nb` steps is selected at the end, so the
+  // serial chain has no per-step mux.
   function [15:0] crc_run;
     input [15:0] c_in;
     input [15:0] strm;
-    input [4:0]  nb;
-    input [15:0] poly;
-    input [4:0]  w;
+    input [4:0]  nb;            // 0..16
+    input [15:0] poly_al;
     integer k;
-    reg [15:0] c, cm;
+    reg [16*17-1:0] st;         // st[16*k +: 16] = CRC after k bits
+    reg [15:0] c;
     reg top;
     begin
-      cm = nmask(w);
       c  = c_in;
-      for (k = 0; k < 16; k = k + 1)
-        if (k < nb) begin
-          top = |(c & (16'h1 << (w - 5'd1)));
-          c   = (c << 1) & cm;
-          if (top ^ strm[k]) c = c ^ (poly & cm);
-        end
-      crc_run = c;
+      st = {(16*17){1'b0}};
+      st[15:0] = c;
+      for (k = 0; k < 16; k = k + 1) begin
+        top = c[15] ^ strm[k];
+        c   = {c[14:0], 1'b0} ^ ({16{top}} & poly_al);
+        st[16*(k+1) +: 16] = c;
+      end
+      crc_run = st[16*nb +: 16];
     end
   endfunction
 
@@ -180,6 +183,9 @@ module pe_engine (
   wire [4:0] crc_w       = (r9[4:0] == 5'd0 || r9[4:0] > 5'd16) ? 5'd16 : r9[4:0];
   wire       crc_snoop_in = r9[6];
   wire [15:0] crc_mask   = nmask(crc_w);
+  wire [4:0]  crc_sh     = 5'd16 - crc_w;                   // 0..15
+  wire [15:0] crc_poly_al = (crc_poly & crc_mask) << crc_sh;
+  wire [15:0] crc_init_al = (crc_init & crc_mask) << crc_sh;
 
   // ------------------------------------------------------------------
   // instruction memory (no reset: always loaded by host before use)
@@ -212,7 +218,13 @@ module pe_engine (
   reg [15:0] x, y, osr, isr, crc;
   reg [4:0]  osr_cnt, isr_cnt, delay;
   reg        crc_on;
+  reg        pend_v;                  // CRC pipeline: bits fed last clock
+  reg [15:0] pend_strm;
+  reg [4:0]  pend_nb;
   reg [24:0] acc;
+  wire [15:0] crc_val = crc >> crc_sh;              // right-aligned CRC (software view)
+  // CRC pipeline stage: absorb last clock's bits (off the execute critical path)
+  wire [15:0] crc_base = pend_v ? crc_run(crc, pend_strm, pend_nb, crc_poly_al) : crc;
   wire [19:0] pins_rot = rotr20(pins_in, mod20({1'b0, in_base}));
 
   // fractional clock divider: tick when acc + 256 >= div
@@ -234,6 +246,9 @@ module pe_engine (
   reg [4:0]  n_pc, n_osr_cnt, n_isr_cnt, n_delay;
   reg [15:0] n_x, n_y, n_osr, n_isr, n_crc;
   reg        n_crc_on, n_irq;
+  reg        n_pend_v;
+  reg [15:0] n_pend_strm;
+  reg [4:0]  n_pend_nb;
   reg [19:0] n_out_val, n_out_own, n_oe_val, n_oe_own;
   reg        tx_pop, rx_push;
   reg [15:0] rx_push_data;
@@ -256,7 +271,8 @@ module pe_engine (
   reg [15:0] ed_val;
 
   always @* begin
-    n_pc = pc; n_x = x; n_y = y; n_osr = osr; n_isr = isr; n_crc = crc;
+    n_pc = pc; n_x = x; n_y = y; n_osr = osr; n_isr = isr; n_crc = crc_base;
+    n_pend_v = 1'b0; n_pend_strm = 16'h0; n_pend_nb = 5'd0;
     n_osr_cnt = osr_cnt; n_isr_cnt = isr_cnt; n_delay = delay;
     n_crc_on = crc_on; n_irq = irq;
     n_out_val = out_val; n_out_own = out_own; n_oe_val = oe_val; n_oe_own = oe_own;
@@ -339,7 +355,7 @@ module pe_engine (
               3'd2: v = y;
               3'd4: v = isr;
               3'd5: v = osr;
-              3'd6: v = crc;
+              3'd6: v = crc_val;
               default: v = 16'h0;
             endcase
             v = v & nmask(n);
@@ -370,11 +386,11 @@ module pe_engine (
             if (out_shr) begin
               data  = osr_src & m;
               n_osr = osr_src >> n;
-              strm  = data;
+              strm  = osr_src;                  // bits fed in order osr[0], osr[1], ...
             end else begin
               data  = (osr_src >> (5'd16 - n)) & m;
               n_osr = osr_src << n;
-              strm  = bitrev16(data << (5'd16 - n));
+              strm  = bitrev16(osr_src);        // bits fed in order osr[15], osr[14], ...
             end
             n_osr_cnt = sat16({1'b0, cnt_src} + {1'b0, n});
             if (crc_on && !crc_snoop_in) begin
@@ -427,7 +443,7 @@ module pe_engine (
             3'd4: v = tx_nempty ? 16'h0 : 16'hFFFF;
             3'd5: v = isr;
             3'd6: v = osr;
-            3'd7: v = crc;
+            3'd7: v = crc_val;
           endcase
           if (args[4:3] == 2'd1)      v = ~v;
           else if (args[4:3] == 2'd2) v = bitrev16(v);
@@ -436,7 +452,7 @@ module pe_engine (
             3'd1: n_x = v;
             3'd2: n_y = v;
             3'd3: begin ed_valid = 1'b1; ed_dirs = 1'b1; ed_base = out_base; ed_cnt = out_count; ed_val = v; end
-            3'd4: n_crc = v & crc_mask;
+            3'd4: n_crc = (v & crc_mask) << crc_sh;
             3'd5: begin take = 1'b1; jaddr = v[4:0]; end
             3'd6: begin n_isr = v; n_isr_cnt = 5'd0; end
             3'd7: begin n_osr = v; n_osr_cnt = 5'd0; end
@@ -459,7 +475,7 @@ module pe_engine (
           case (args[7:5])
             3'd0: begin flag_we = 1'b1; flag_idx = args[2:0]; flag_val = 1'b1; end
             3'd1: begin flag_we = 1'b1; flag_idx = args[2:0]; flag_val = 1'b0; end
-            3'd2: n_crc = crc_init & crc_mask;
+            3'd2: n_crc = crc_init_al;
             3'd3: n_crc_on = 1'b1;
             3'd4: n_crc_on = 1'b0;
             3'd5: n_irq = 1'b1;
@@ -471,7 +487,7 @@ module pe_engine (
       // ---- commit / discard ----
       if (stall) begin
         // keep only the side-set: undo every other effect
-        n_pc = pc; n_x = x; n_y = y; n_osr = osr; n_isr = isr; n_crc = crc;
+        n_pc = pc; n_x = x; n_y = y; n_osr = osr; n_isr = isr; n_crc = crc_base;
         n_osr_cnt = osr_cnt; n_isr_cnt = isr_cnt;
         n_crc_on = crc_on; n_irq = irq;
         tx_pop = 1'b0; rx_push = 1'b0;
@@ -487,7 +503,9 @@ module pe_engine (
             n_out_own = n_out_own | dr[39:20];
           end
         end
-        if (feed) n_crc = crc_run(crc, strm, nbits, crc_poly, crc_w);
+        if (feed) begin
+          n_pend_v = 1'b1; n_pend_strm = strm; n_pend_nb = nbits;
+        end
         if (!exec_valid) n_delay = dly;
         if (take)               n_pc = jaddr;
         else if (exec_valid)    n_pc = pc;
@@ -516,11 +534,13 @@ module pe_engine (
       pc <= 5'd0; x <= 16'h0; y <= 16'h0;
       osr <= 16'h0; osr_cnt <= 5'd16; isr <= 16'h0; isr_cnt <= 5'd0;
       delay <= 5'd0; acc <= 25'd0; crc <= 16'h0; crc_on <= 1'b0; irq <= 1'b0;
+      pend_v <= 1'b0; pend_strm <= 16'h0; pend_nb <= 5'd0;
       tx_rd <= 2'd0; tx_cnt <= 3'd0; rx_rd <= 2'd0; rx_cnt <= 3'd0;
     end else begin
       pc <= n_pc; x <= n_x; y <= n_y;
       osr <= n_osr; osr_cnt <= n_osr_cnt; isr <= n_isr; isr_cnt <= n_isr_cnt;
       delay <= n_delay; crc <= n_crc; crc_on <= n_crc_on; irq <= n_irq;
+      pend_v <= n_pend_v; pend_strm <= n_pend_strm; pend_nb <= n_pend_nb;
       if (en) acc <= tick_now ? acc_add - div : acc_add;
 
       // TX FIFO: engine pops, host pushes
@@ -540,7 +560,7 @@ module pe_engine (
                    r9[15:7], r9[5], pins_rot[19:16]};
 
   // debug / lockstep observation port
-  assign dbg = {21'h0, rx_cnt, tx_cnt, crc_on, crc, delay, isr_cnt, osr_cnt,
+  assign dbg = {5'h0, crc_val, rx_cnt, tx_cnt, crc_on, crc, delay, isr_cnt, osr_cnt,
                 isr, osr, y, x, pc};
 
 endmodule
