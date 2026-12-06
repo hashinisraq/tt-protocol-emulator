@@ -1,14 +1,14 @@
 # Protocol Emulator ISA — Spec v0.1
 
 Project: `tt_um_hashinisraq_protoemu` · Target: Tiny Tapeout IHP CMOS5L, 8x4 tiles
-Status: v0.1 decisions locked — 16-bit data, 4 engines (fallback 2), 32-bit host frames.
+Status: v0.1 decisions locked — 16-bit data, 2 engines on silicon (core supports N=1..4), 32-bit host frames.
 Golden model: `model/sim.py` is the executable reference for every rule below.
 
 ---
 
 ## 1. Overview
 
-The chip contains **N programmable engines** (baseline N = 4). Each engine is a tiny
+The chip contains **N programmable engines** (silicon: N = 2; the RTL and model support N = 1..4). Each engine is a tiny
 processor that runs a short program (≤ 32 instructions) and controls pins with
 cycle-exact timing. Protocols (UART, SPI, I2C, …) are programs, not hardware.
 
@@ -262,7 +262,20 @@ Uses PINDIRS for open-drain (SET pindirs 1 = pull low, 0 = release).
 
 ---
 
-## 11. Area estimate (4 engines, flop-based IMEM)
+## 11. Area
+
+Measured (Yosys + IHP sg13g2 typical library, flop-based IMEM):
+
+| Engines | Cell area | Cells | Result in 8x4 (≈1.0 mm²) |
+|---|---|---|---|
+| 4 | ~487,000 µm² | 29.8K | fails global placement at 60% target density |
+| 2 | ~248,000 µm² | 15.0K | chosen for silicon |
+
+About 4,000 of the 4-engine flops come from IMEM and FIFOs; IHP's only flop is a
+reset flop (`dfrbpq`), so flop storage dominates area. An SRAM-macro IMEM would be
+the path back to 4 engines.
+
+Original estimate (kept for reference):
 
 | Block | Est. cells |
 |---|---|
@@ -279,7 +292,7 @@ If over budget: drop to 2 engines, or move IMEM to an IHP SRAM macro.
 
 ## 12. Open decisions
 
-1. Engines: 4 (baseline) vs 2 (fallback if area/timing fails).
+1. Engines: 2 on silicon (4 did not fit at 60% placement density).
 2. Data width: 16 bits (chosen for area) vs 32.
 3. Line coder + bit stuffing (USB/10BASE-T helpers): stretch, after core is hardened.
 4. IMEM: flops first; SRAM only if area forces it.

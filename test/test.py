@@ -129,9 +129,9 @@ async def test_host_readback(dut):
     h = Host(dut)
     await h.start()
     await h.frame(EXEC, 0, 0, assemble("set x, 21").words[0])
-    await h.frame(EXEC, 2, 0, assemble("set y, 7").words[0])
+    await h.frame(EXEC, 1, 0, assemble("set y, 7").words[0])
     assert await h.read(RD_DBG, 0, 1) == 21
-    assert await h.read(RD_DBG, 2, 2) == 7
+    assert await h.read(RD_DBG, 1, 2) == 7
     status = (await h.frame(NOP)) & 0xFFFF
     assert status == 0, f"status={status:#06x}"
 

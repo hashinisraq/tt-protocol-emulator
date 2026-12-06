@@ -2,7 +2,8 @@
  * Copyright (c) 2026 Hashin Israq
  * SPDX-License-Identifier: Apache-2.0
  *
- * Programmable protocol emulator: 4 pin engines + host SPI target.
+ * Programmable protocol emulator: 2 pin engines + host SPI target.
+ * (pe_core is parameterized; N=4 does not fit 8x4 tiles at 60% placement density.)
  * Pinout:
  *   ui[0]  HOST_SCK    ui[1] HOST_CS_N   ui[2] HOST_MOSI   uo[7] HOST_MISO
  *   ui[7:3]  engine pins 0..4   (input)
@@ -45,7 +46,7 @@ module tt_um_hashinisraq_protoemu (
   );
 
   /* verilator lint_off PINCONNECTEMPTY */
-  pe_core #(.N(4)) u_core (
+  pe_core #(.N(2)) u_core (
     .clk       (clk),
     .rst_n     (rst_n),
     .pin_in_lo (ui_in[7:3]),
