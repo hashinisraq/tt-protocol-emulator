@@ -11,6 +11,14 @@ Timing rules modelled here (RTL must follow):
   * FLAGS written in cycle c are visible to all engines in cycle c+1;
     if engines write the same flag in one cycle, the higher engine index wins.
   * Pin conflicts: the highest engine index that has ever driven a pin owns it.
+  * Pin-write counts (OUT_COUNT, SET_COUNT, SIDE_COUNT) and CRC_WIDTH clamp to 16.
+  * Host transactions (one per cycle, see Chip.cycle):
+      - reads (RD_RXF, RD_STATUS, RD_DBG) sample state BEFORE the clock edge,
+        and an RD_RXF pop frees FIFO space for an engine push in the same cycle;
+      - writes take effect AT the edge, after the engines' own update
+        (a TX FIFO push can use the slot freed by an engine PULL in the same cycle);
+      - EXEC/STEP run inside that clock cycle, with pre-edge pins and flags
+        (only legal while the engine is disabled).
 """
 from collections import deque
 
@@ -49,6 +57,7 @@ class Engine:
         self.regs = [0] * N_CFG_REGS
         self.regs[0] = 1                      # CLKDIV_INT = 1 -> tick every clock
         self.enabled = False
+        self.pending = None                   # host EXEC/STEP, executed on next clock
         self.txf, self.rxf = deque(), deque()
         self.restart()
 
@@ -82,8 +91,12 @@ class Engine:
         return min(self.f("push_thresh") or 16, 16)
 
     @property
+    def crc_width(self):
+        return min(self.f("crc_width") or 16, 16)
+
+    @property
     def crc_mask(self):
-        return (1 << (self.f("crc_width") or 16)) - 1
+        return (1 << self.crc_width) - 1
 
     # ---------- helpers ----------
     def read_pins(self, base, n):
@@ -93,7 +106,7 @@ class Engine:
         return v
 
     def crc_feed(self, bit):
-        w = self.f("crc_width") or 16
+        w = self.crc_width
         top = (self.crc >> (w - 1)) & 1
         self.crc = (self.crc << 1) & self.crc_mask
         if top ^ bit:
@@ -128,6 +141,15 @@ class Engine:
 
     # ---------- clocking ----------
     def clock(self):
+        if self.pending is not None:          # host EXEC/STEP (engine must be disabled)
+            kind, instr = self.pending
+            self.pending = None
+            if kind == "exec":
+                self.tick(forced=instr)
+            else:
+                self.delay = 0
+                self.tick()
+            return
         if not self.enabled:
             return
         self.acc += 256
@@ -198,7 +220,7 @@ class Engine:
             return False, None
 
         if op == 2:                                            # IN
-            src, n = args >> 5, (args & 31) or 16
+            src, n = args >> 5, min((args & 31) or 16, 16)
             will_push = self.f("autopush") and min(16, self.isr_cnt + n) >= self.push_thresh
             if will_push and len(self.rxf) >= FIFO_DEPTH:
                 return True, None
@@ -211,7 +233,7 @@ class Engine:
             return False, None
 
         if op == 3:                                            # OUT
-            dst, n = args >> 5, (args & 31) or 16
+            dst, n = args >> 5, min((args & 31) or 16, 16)
             if self.f("autopull") and self.osr_cnt >= self.pull_thresh:
                 if not self.txf:
                     return True, None
@@ -321,7 +343,7 @@ class Chip:
         self.out_own = [[False] * NPINS for _ in range(n_engines)]
         self.oe_val = [[0] * NPINS for _ in range(n_engines)]
         self.oe_own = [[False] * NPINS for _ in range(n_engines)]
-        self.cycle = 0
+        self.ncycle = 0
         self.last_read = 0
 
     # ---------- pins ----------
@@ -329,7 +351,7 @@ class Chip:
         return self.sync2[i % NPINS]
 
     def drive(self, e, base, count, value, dirs=False):
-        for k in range(count):
+        for k in range(min(count, 16)):
             p = (base + k) % NPINS
             if dirs:
                 self.oe_val[e][p], self.oe_own[e][p] = (value >> k) & 1, True
@@ -378,8 +400,23 @@ class Chip:
             e.clock()
         self.flags_q = self.flags_d
         self.sync2, self.sync1 = self.sync1, raw
-        self.cycle += 1
+        self.ncycle += 1
         return self.outputs()
+
+    # ---------- canonical cycle: one host transaction + one clock edge ----------
+    READ_CMDS = (RD_RXF, RD_STATUS, RD_DBG)
+    PRE_CMDS = (RD_RXF, RD_STATUS, RD_DBG, EXEC, STEP)   # applied before the edge
+
+    def cycle(self, ui_in=0, uio_in=0, op=None):
+        """One clock cycle with an optional host op (cmd, eng, addr, data).
+        Returns (outputs, read_data). This ordering is what the RTL implements."""
+        rdata = None
+        if op is not None and op[0] in self.PRE_CMDS:
+            rdata = self.host(*op)
+        self.step(ui_in, uio_in)
+        if op is not None and op[0] not in self.PRE_CMDS:
+            self.host(*op)
+        return self.outputs(), rdata
 
     # ---------- host interface (transaction level) ----------
     def host(self, cmd, eng=0, addr=0, data=0):
@@ -409,10 +446,9 @@ class Chip:
                     en.restart()
                 en.enabled = bool((data >> i) & 1)
         elif cmd == EXEC:
-            e.tick(forced=data & MASK16)
+            e.pending = ("exec", data & MASK16)      # runs in the next clock cycle
         elif cmd == STEP:
-            e.delay = 0
-            e.tick()
+            e.pending = ("step", 0)
         elif cmd == RD_DBG:
             return [e.pc, e.x, e.y, e.osr, e.isr, e.crc, self.flags_q, 0][addr & 7]
         return 0

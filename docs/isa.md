@@ -69,7 +69,7 @@ Shared between engines: **FLAGS[7:0]** (sync between engines, readable by host).
 | 110 | `SET` | dst[7:5] data[4:0] | Write 5-bit immediate |
 | 111 | `SYS` | sub[7:5] — idx[2:0] | Flags, CRC control |
 
-`count` = 1–16 (encoding 0 means 16).
+`count` = 1–16 (encoding 0 means 16; 17–31 are treated as 16).
 
 ### 4.1 JMP cond
 

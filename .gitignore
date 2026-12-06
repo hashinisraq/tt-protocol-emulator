@@ -12,3 +12,5 @@ test/__pycache__/
 test/results.xml
 test/gate_level_netlist.v
 __pycache__/
+verif/sim_build/
+verif/results.xml
