@@ -274,8 +274,13 @@ pull low). One TX word per byte: `[15]` START/repeated START, `[14]` STOP,
 (0 = ACK). Every SCL release waits on `WAIT 1 gpio SCL`, so clock stretching works.
 SCL period = 18 ticks (100 kHz at 60 MHz: CLKDIV = 33.33).
 
-Verified against a behavioral I2C target (model/protocols.py): write, register-pointer
-set, repeated-START read with ACK/NACK, wrong-address NACK, 25-cycle clock stretching.
+Verified against two independent targets:
+- a behavioral I2C target (model/protocols.py), in the model and in RTL lockstep:
+  write, register-pointer set, repeated-START read with ACK/NACK, wrong-address NACK,
+  25-cycle clock stretching;
+- a third-party RTL I2C target (OpenCores `i2cSlave`, verif/i2c_rtl), with the program
+  loaded over the host SPI exactly as on the demo board: 3-byte write, 4-byte
+  auto-increment read with repeated START and final NACK, wrong-address NACK.
 
 ---
 
