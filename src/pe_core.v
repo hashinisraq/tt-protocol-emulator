@@ -149,7 +149,7 @@ module pe_core #(
     h_rdata = 16'h0;
     dsel    = 128'h0;
     for (s = 0; s < N; s = s + 1)
-      if (h_eng == s) dsel = dbg_flat[128*s +: 128];
+      if (h_eng == s[3:0]) dsel = dbg_flat[128*s +: 128];
     if (h_valid) begin
       case (h_cmd)
         RD_RXF: if (sel_valid) h_rdata = e_rxf_rdata[16*h_eng[1:0] +: 16];
@@ -170,5 +170,8 @@ module pe_core #(
       endcase
     end
   end
+
+  wire _unused = &{1'b0, pin_oe[11:0], pin_val[4:0], h_addr[7:5],
+                   dsel[127:100], dsel[83:69]};
 
 endmodule

@@ -52,33 +52,33 @@ module pe_engine (
   // ------------------------------------------------------------------
   // helpers
   // ------------------------------------------------------------------
+  /* verilator lint_off UNUSEDSIGNAL */
   function [4:0] mod20;
     input [5:0] v;
+    reg   [5:0] r;
     begin
-      if (v >= 6'd60)      mod20 = v - 6'd60;
-      else if (v >= 6'd40) mod20 = v - 6'd40;
-      else if (v >= 6'd20) mod20 = v - 6'd20;
-      else                 mod20 = v[4:0];
+      if (v >= 6'd60)      r = v - 6'd60;
+      else if (v >= 6'd40) r = v - 6'd40;
+      else if (v >= 6'd20) r = v - 6'd20;
+      else                 r = v;
+      mod20 = r[4:0];
+    end
+  endfunction
+  /* verilator lint_on UNUSEDSIGNAL */
+
+  function [19:0] rotl20;             // b = 0..19
+    input [19:0] v;
+    input [4:0]  b;
+    begin
+      rotl20 = (v << b) | (v >> (5'd20 - b));
     end
   endfunction
 
-  function [19:0] rotl20;
+  function [19:0] rotr20;             // b = 0..19
     input [19:0] v;
     input [4:0]  b;
-    reg   [39:0] t;
     begin
-      t = {v, v} << b;
-      rotl20 = t[39:20];
-    end
-  endfunction
-
-  function [19:0] rotr20;
-    input [19:0] v;
-    input [4:0]  b;
-    reg   [39:0] t;
-    begin
-      t = {v, v} >> b;
-      rotr20 = t[19:0];
+      rotr20 = (v >> b) | (v << (5'd20 - b));
     end
   endfunction
 
@@ -224,6 +224,9 @@ module pe_engine (
   wire issue     = exec_valid || step || (tick_now && delay == 5'd0);
   wire dec_delay = tick_now && delay != 5'd0 && !exec_valid && !step;
   wire [15:0] instr = exec_valid ? exec_instr : imem[pc];
+  wire [4:0]  jmp_idx  = mod20({1'b0, jmp_pin});
+  wire [4:0]  wpin_idx = mod20({1'b0, in_base} + {1'b0, instr[4:0]});
+  wire [4:0]  wgpio_idx = mod20({1'b0, instr[4:0]});
 
   // ------------------------------------------------------------------
   // execute (combinational next state)
@@ -240,6 +243,9 @@ module pe_engine (
   reg [7:0]  args;
   reg [2:0]  dbits, sc;
   reg [2:0]  sv;
+  /* verilator lint_off UNUSEDSIGNAL */
+  reg [4:0]  sv5;                     // only [2:0] used (max 3 side-set pins)
+  /* verilator lint_on UNUSEDSIGNAL */
   reg        side_en, stall, take, will_push, feed;
   reg [4:0]  jaddr;
   reg [15:0] v, data, osr_src, strm, m;
@@ -267,7 +273,8 @@ module pe_engine (
     sc    = {1'b0, side_count};
     dbits = 3'd5 - sc - {2'b0, side_opt};
     dly   = sd & ((5'h1 << dbits) - 5'h1);
-    sv    = (sd >> dbits) & ((5'h1 << sc) - 5'h1);
+    sv5   = (sd >> dbits) & ((5'h1 << sc) - 5'h1);
+    sv    = sv5[2:0];
     side_en = (sc != 3'd0) && (!side_opt || sd[4]);
     n     = (args[4:0] == 5'd0 || args[4:0] > 5'd16) ? 5'd16 : args[4:0];
 
@@ -297,7 +304,7 @@ module pe_engine (
             3'd3: take = (y == 16'h0);
             3'd4: take = (y != 16'h0);
             3'd5: take = (x != y);
-            3'd6: take = pins_in[mod20({1'b0, jmp_pin})];
+            3'd6: take = pins_in[jmp_idx];
             3'd7: take = (osr_cnt < pull_t);
           endcase
           if (args[7:5] == 3'd2) n_x = x - 16'h1;
@@ -308,8 +315,8 @@ module pe_engine (
         // ---------------- WAIT ----------------
         3'd1: begin
           case (args[6:5])
-            2'd0: v[0] = pins_in[mod20({1'b0, in_base} + {1'b0, args[4:0]})];
-            2'd1: v[0] = pins_in[mod20({1'b0, args[4:0]})];
+            2'd0: v[0] = pins_in[wpin_idx];
+            2'd1: v[0] = pins_in[wgpio_idx];
             2'd2: v[0] = flags_in[args[2:0]];
             default: v[0] = args[7];
           endcase
@@ -527,6 +534,10 @@ module pe_engine (
       rx_cnt <= rx_cnt + {2'b0, rx_push} - {2'b0, rx_pop_ok};
     end
   end
+
+  // unused config bits / rotation bits (spare for future features)
+  wire _unused = &{1'b0, r1[15:8], r2[15], r4[15:10], r5[15:10], r6[15:10],
+                   r9[15:7], r9[5], pins_rot[19:16]};
 
   // debug / lockstep observation port
   assign dbg = {21'h0, rx_cnt, tx_cnt, crc_on, crc, delay, isr_cnt, osr_cnt,

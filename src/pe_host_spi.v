@@ -35,7 +35,7 @@ module pe_host_spi (
 
   reg [2:0]  sck_s, cs_s;
   reg [1:0]  mosi_s;
-  reg [31:0] rx_sr, tx_sr;
+  reg [30:0] rx_sr, tx_sr;
   reg [5:0]  bitcnt;
   reg [15:0] rd_latch;
 
@@ -47,7 +47,7 @@ module pe_host_spi (
   always @(posedge clk) begin
     if (!rst_n) begin
       sck_s <= 3'b000; cs_s <= 3'b111; mosi_s <= 2'b00;
-      rx_sr <= 32'h0; tx_sr <= 32'h0; bitcnt <= 6'd0; rd_latch <= 16'h0;
+      rx_sr <= 31'h0; tx_sr <= 31'h0; bitcnt <= 6'd0; rd_latch <= 16'h0;
       spi_miso <= 1'b0;
       h_valid <= 1'b0; h_cmd <= 4'h0; h_eng <= 4'h0; h_addr <= 8'h0; h_data <= 16'h0;
     end else begin
@@ -61,11 +61,11 @@ module pe_host_spi (
 
       if (cs_fall) begin
         bitcnt   <= 6'd0;
-        tx_sr    <= {rd_latch, status};
+        tx_sr    <= {rd_latch[14:0], status};
         spi_miso <= rd_latch[15];
       end else if (cs_active) begin
         if (sck_rise && bitcnt != 6'd32) begin
-          rx_sr  <= {rx_sr[30:0], mosi_s[1]};
+          rx_sr  <= {rx_sr[29:0], mosi_s[1]};
           bitcnt <= bitcnt + 6'd1;
           if (bitcnt == 6'd31) begin
             h_valid <= 1'b1;
@@ -73,7 +73,7 @@ module pe_host_spi (
           end
         end
         if (sck_fall) begin
-          tx_sr    <= {tx_sr[30:0], 1'b0};
+          tx_sr    <= {tx_sr[29:0], 1'b0};
           spi_miso <= tx_sr[30];
         end
       end
