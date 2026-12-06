@@ -20,6 +20,12 @@ from asm import assemble                                    # noqa: E402
 from protocols import (uart_wave, i2c_word, i2c_wired_and, I2CTarget,  # noqa: E402
                        spi_word, SPITarget, JTAGTap, jtag_words, jtag_read_idcode_seq,
                        ws2812_decode)
+from protocols import (shift_segments, shift_read_bits, swd_line_reset, swd_read,  # noqa: E402
+                       swd_write, swd_parse_read, SWDTarget, mdio_read, mdio_write, MDIOPhy,
+                       bidir_line, ps2_wave, crc8_maxim, onewire_word, OneWireDevice,
+                       spi_controller_wave, nec_words, IRReceiver, nec_decode,
+                       manchester_frame, manchester_find, manchester_decode_wave,
+                       uart_wave_parity, uart_decode_parity)
 from sim import (Chip, CFG_FIELDS, N_CFG_REGS, WR_IMEM, WR_CFG, WR_TXF,  # noqa: E402
                  RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG)
 
@@ -414,6 +420,206 @@ async def test_concurrent_uart_and_i2c(dut):
     assert tgt.mem[0x20:0x23] == bytes([0x11, 0x22, 0x33])
     assert overlap > 1000, f"engines barely overlapped ({overlap} cycles)"
     dut._log.info(f"UART + I2C concurrently: {overlap} cycles with both buses active")
+
+
+# ============================== batch A: SWD, MDIO, PS/2, 1-Wire, SPI target, IR, ...
+async def run_multi(ls, device_step, tx, ncycles, rx_engines=(0,)):
+    """Lockstep loop: device_step(uo, uio_out, uio_oe) -> (pins_lo, uio_in). tx: [(eng, word)].
+    One host transaction per cycle: TX pushes first, otherwise RX reads."""
+    pending, rx, outs, samples = list(tx), {e: [] for e in rx_engines}, (0, 0, 0), []
+    for _ in range(ncycles):
+        pins_lo, uio_in = device_step(*outs)
+        op = None
+        if pending and len(ls.model.eng[pending[0][0]].txf) < 4:
+            e, w = pending.pop(0)
+            op = (WR_TXF, e, 0, w)
+        else:
+            for e in rx_engines:
+                if ls.model.eng[e].rxf:
+                    op = (RD_RXF, e, 0, 0)
+                    break
+        outs, rd = await ls.cycle(op, pins_lo, uio_in)
+        samples.append(outs[0])
+        if op and op[0] == RD_RXF:
+            rx[op[1]].append(rd)
+    return rx, samples
+
+
+SHIFT_CFG = dict(clkdiv_int=2, side_base=6, out_base=13, out_count=1, in_base=13, set_base=13,
+                 set_count=1, out_shr=1, in_shr=1, autopull=1, pull_thresh=16)
+
+
+async def shift_run(ls, dev, segs, cycles):
+    words, reads = shift_segments(segs)
+
+    def step(uo, uio_out, uio_oe):
+        line = bidir_line(uio_out, uio_oe, 1, dev.drive)
+        dev.step((uo >> 1) & 1, line)
+        return 0, (line << 1) | 1
+    rx, _ = await run_multi(ls, step, [(0, w) for w in words], cycles)
+    return shift_read_bits(rx[0], reads)
+
+
+@cocotb.test()
+async def test_swd(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    ls.idle = (0, 0b10)
+    await ls.load(0, prog("bidir_shift.asm"), **SHIFT_CFG)
+    await ls.ctrl(0b0001, 0b0001)
+    tgt = SWDTarget(dpidr=0x2BA01477)
+    segs = (swd_line_reset() + swd_read(0, 0) + [("w", [0, 0])] + swd_write(0, 1, 0x50000000)
+            + swd_read(0, 1))
+    bits = await shift_run(ls, tgt, segs, 6000)
+    assert swd_parse_read(bits[0:38]) == (1, 0x2BA01477, True)
+    assert bits[39:42] == [1, 0, 0]
+    assert swd_parse_read(bits[43:81]) == (1, 0xF0000000, True)
+
+
+@cocotb.test()
+async def test_mdio(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    ls.idle = (0, 0b10)
+    await ls.load(0, prog("bidir_shift.asm"), **SHIFT_CFG)
+    await ls.ctrl(0b0001, 0b0001)
+    phy = MDIOPhy(phyad=1, regs={2: 0x0022, 3: 0x1622})
+    bits = await shift_run(ls, phy, mdio_read(1, 2) + mdio_write(1, 0, 0x1140) + mdio_read(1, 0),
+                           5000)
+    vals = [sum(x << (15 - k) for k, x in enumerate(bits[18 * i + 2:18 * i + 18])) for i in range(2)]
+    assert vals == [0x0022, 0x1140], [hex(v) for v in vals]
+
+
+@cocotb.test()
+async def test_ps2_rx(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    ls.idle = (0b11, 0)
+    await ls.load(0, prog("ps2_rx.asm"), in_base=0, in_shr=1, crc_width=1, crc_poly=1,
+                  crc_snoop_in=1)
+    await ls.ctrl(0b0001, 0b0001)
+    keys = [0x1C, 0xF0, 0x1C, 0x5A]
+    wave = iter(ps2_wave(keys, half=24, bad_parity={2}))
+
+    def step(*_):
+        clk, data = next(wave, (1, 1))
+        return data | (clk << 1), 0
+    rx, _ = await run_multi(ls, step, [], 24 * 2 * 11 * 4 + 24 * 4 * 5 + 50)
+    assert [(w >> 1) & 0xFF for w in rx[0]] == keys
+    _, status = await ls.cycle((RD_STATUS, 0, 0, 0))
+    assert status & 0x100
+
+
+@cocotb.test()
+async def test_onewire_read_rom(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    ls.idle = (0, 1)
+    await ls.load(0, prog("onewire.asm"), clkdiv_int=6, set_base=12, set_count=1, out_base=12,
+                  out_count=1, in_base=12, out_shr=1, in_shr=1, crc_poly=0x31, crc_width=8,
+                  crc_snoop_in=1)
+    await ls.ctrl(0b0001, 0b0001)
+    rom7 = [0x28, 0xA2, 0xD9, 0x84, 0x00, 0x16, 0x02]
+    dev = OneWireDevice(rom7, clocks_per_us=3)
+
+    def step(uo, uio_out, uio_oe):
+        master_low = bool(uio_oe & 1) and not (uio_out & 1)
+        dev.step(master_low)
+        return 0, 0 if (master_low or dev.pull) else 1
+    tx = [(0, onewire_word(0)), (0, onewire_word(1, 0x33))] + [(0, onewire_word(2))] * 8
+    rx, _ = await run_multi(ls, step, tx, 24000)
+    assert rx[0][0] & 1 == 0
+    assert [w >> 8 for w in rx[0][1:]] == rom7 + [crc8_maxim(rom7)]
+    _, crc = await ls.cycle((RD_DBG, 0, 5, 0))
+    assert crc == 0
+
+
+@cocotb.test()
+async def test_spi_target(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    ls.idle = (0b100, 0)
+    await ls.load(0, prog("spi_target.asm"), in_base=0, jmp_pin=2, out_base=5, out_count=1)
+    await ls.ctrl(0b0001, 0b0001)
+    wave, rises = spi_controller_wave([[0x9F, 0x00, 0x00], [0x03, 0x10]], half=8)
+    rises, miso, it = set(rises), [], iter(enumerate(wave))
+
+    def step(uo, *_):
+        i, (mosi, sck, cs) = next(it, (None, (0, 0, 1)))
+        if i in rises:
+            miso.append(uo & 1)
+        return mosi | (sck << 1) | (cs << 2), 0
+    replies = [0xAA, 0xC2, 0x28, 0x55, 0x66]
+    rx, _ = await run_multi(ls, step, [(0, r << 8) for r in replies], len(wave) + 50)
+    assert [w & 0xFF for w in rx[0]] == [0x9F, 0x00, 0x00, 0x03, 0x10]
+    assert [sum(miso[8 * j + k] << (7 - k) for k in range(8)) for j in range(5)] == replies
+
+
+@cocotb.test()
+async def test_nec_ir_loopback(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    ls.idle = (1, 0)
+    await ls.load(0, prog("ir_tx.asm"), clkdiv_int=2, set_base=5, set_count=1, out_shr=1)
+    await ls.load(1, prog("pulse_capture.asm"), clkdiv_int=4, in_base=0, jmp_pin=0)
+    await ls.ctrl(0b0011, 0b0011)
+    irr = IRReceiver(window=40)
+    rx, _ = await run_multi(ls, lambda uo, *_: (irr.step(uo & 1), 0),
+                            [(0, w) for w in nec_words(0x04, 0x08)], 48000, rx_engines=(1,))
+    assert nec_decode(rx[1]) == (0x04, 0x08)
+
+
+@cocotb.test()
+async def test_manchester_loopback(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    await ls.load(0, prog("manchester_tx.asm"), side_base=5, autopull=1, pull_thresh=8,
+                  out_shr=1)
+    await ls.load(1, prog("manchester_rx.asm"), in_base=0, jmp_pin=0, in_shr=1, autopush=1,
+                  push_thresh=16)
+    await ls.ctrl(0b0011, 0b0011)
+    payload = list(b"Manchester!")
+    rx, samples = await run_multi(ls, lambda uo, *_: (uo & 1, 0),
+                                  [(0, b) for b in manchester_frame(payload)], 3500,
+                                  rx_engines=(1,))
+    rx_bits = [(w >> k) & 1 for w in rx[1] for k in range(16)]
+    assert manchester_find(rx_bits, nbytes=len(payload)) == payload
+    tx_bits = manchester_decode_wave([u & 1 for u in samples], half=8)
+    assert manchester_find(tx_bits, nbytes=len(payload)) == payload
+
+
+@cocotb.test()
+async def test_uart_parity_and_rs485(dut):
+    ls = Lockstep(dut)
+    for odd in (0, 1):
+        await ls.reset()
+        ls.idle = (1, 0)
+        P = dict(crc_width=1, crc_poly=1, crc_init=odd)
+        await ls.load(0, prog("uart_tx_parity.asm"), clkdiv_int=4, out_base=5, out_count=1,
+                      side_base=5, out_shr=1, **P)
+        await ls.load(1, prog("uart_rx_parity.asm"), clkdiv_int=4, in_base=0, jmp_pin=0,
+                      in_shr=1, crc_snoop_in=1, **P)
+        await ls.ctrl(0b0011, 0b0011)
+        wave = iter(uart_wave_parity([0x3C, 0x81, 0x55], 32, odd=bool(odd), bad_parity={1}))
+        rx, samples = await run_multi(ls, lambda *_: (next(wave, 1), 0),
+                                      [(0, b) for b in (0x00, 0x7F, 0xA5)], 2500,
+                                      rx_engines=(1,))
+        frames = uart_decode_parity([u & 1 for u in samples], 32)
+        assert [b for b, _ in frames] == [0x00, 0x7F, 0xA5]
+        assert all(p == (bin(b).count("1") + odd) & 1 for b, p in frames)
+        assert [w & 0xFF for w in rx[1]] == [0x3C, 0x81, 0x55]
+        _, status = await ls.cycle((RD_STATUS, 0, 0, 0))
+        assert status & 0x200
+    # RS-485 direction control
+    await ls.reset()
+    await ls.load(0, prog("uart_tx_rs485.asm"), clkdiv_int=4, out_base=5, out_count=1,
+                  side_base=5, out_shr=1, set_base=6, set_count=1)
+    await ls.ctrl(0b0001, 0b0001)
+    _, samples = await run_multi(ls, lambda *_: (0, 0), [(0, b) for b in (0x11, 0x22)], 1400)
+    tx, de = [u & 1 for u in samples], [(u >> 1) & 1 for u in samples]
+    assert uart_decode(tx, 32) == [0x11, 0x22]
+    first = tx.index(1)
+    assert all(de[i] for i in range(first, len(tx)) if tx[i] == 0) and de[-1] == 0
 
 
 # ============================== constrained random ==============================

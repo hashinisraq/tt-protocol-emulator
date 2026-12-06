@@ -267,3 +267,438 @@ def ws2812_decode(samples, tick):
         else:
             i += 1
     return [sum(b << (7 - k) for k, b in enumerate(bits[p:p + 8])) for p in range(0, len(bits) - 7, 8)]
+
+
+# ------------------------------------------------------------------ bidir shifter (SWD, MDIO)
+def shift_segments(segs):
+    """segs: [('w', [bits...]), ('r', n), ...] in time order. Splits writes into <=32-bit and
+    reads into <=16-bit segments. Returns (tx_words, read_lengths) for bidir_shift.asm."""
+    words, reads = [], []
+    for kind, v in segs:
+        if kind == "w":
+            for i in range(0, len(v), 32):
+                bits = v[i:i + 32]
+                words.append(1 | ((len(bits) - 1) << 1))
+                for j in range(0, len(bits), 16):
+                    words.append(sum(b << k for k, b in enumerate(bits[j:j + 16])))
+        else:
+            n = v
+            while n:
+                m = min(n, 16)
+                words.append((m - 1) << 1)
+                reads.append(m)
+                n -= m
+    return words, reads
+
+
+def shift_read_bits(rx_words, read_lengths):
+    """Concatenate the sampled bits of all read segments, in time order."""
+    bits = []
+    for w, n in zip(rx_words, read_lengths):
+        bits += [(w >> (16 - n + k)) & 1 for k in range(n)]
+    return bits
+
+
+def bits_lsb(value, n):
+    return [(value >> k) & 1 for k in range(n)]
+
+
+def bits_msb(value, n):
+    return [(value >> (n - 1 - k)) & 1 for k in range(n)]
+
+
+# ------------------------------------------------------------------ SWD
+def swd_request(apndp, rnw, a):
+    """8-bit SWD request (time order). a = register address A[3:2] as 0..3."""
+    a2, a3 = a & 1, (a >> 1) & 1
+    return [1, apndp, rnw, a2, a3, (apndp + rnw + a2 + a3) & 1, 0, 1]
+
+
+def swd_line_reset():
+    return [("w", [1] * 56), ("w", [0] * 8)]
+
+
+def swd_read(apndp, a):
+    """Segments for an SWD read: request, turnaround, ACK(3), data(32), parity, turnaround."""
+    return [("w", swd_request(apndp, 1, a)), ("r", 1), ("r", 3), ("r", 33), ("r", 1)]
+
+
+def swd_write(apndp, a, value):
+    data = bits_lsb(value, 32)
+    return [("w", swd_request(apndp, 0, a)), ("r", 1), ("r", 3), ("r", 1),
+            ("w", data + [sum(data) & 1]), ("w", [0, 0])]
+
+
+def swd_parse_read(bits):
+    """bits of one swd_read() -> (ack, value, parity_ok)."""
+    ack = bits[1] | bits[2] << 1 | bits[3] << 2
+    data = bits[4:36]
+    value = sum(b << k for k, b in enumerate(data))
+    return ack, value, (sum(data) & 1) == bits[36]
+
+
+class SWDTarget:
+    """SW-DP model: line reset, request parsing with parity, OK ACKs, DPIDR, CTRL/STAT with
+    power-up acknowledge, SELECT, and an AP register file. Drives after CLK rising edges."""
+
+    def __init__(self, dpidr=0x2BA01477):
+        self.dpidr = dpidr
+        self.dp = {1: 0, 2: 0}
+        self.ap = {0: 0, 1: 0, 2: 0, 3: 0}
+        self.state, self.saw_reset, self.ones = "reset", False, 0
+        self.prev_clk, self.drive = 0, None
+        self.log = []
+
+    def step(self, clk, data):
+        if clk and not self.prev_clk:
+            self._rise(data)
+        self.prev_clk = clk
+
+    def _read_reg(self, apndp, a):
+        if apndp:
+            return self.ap[a]
+        if a == 0:
+            return self.dpidr
+        if a == 1:                                       # CTRL/STAT: ACK the power-up requests
+            v = self.dp[1]
+            return v | ((v << 1) & 0xA0000000)
+        return self.dp.get(a, 0)
+
+    def _rise(self, b):
+        st = self.state
+        self.ones = self.ones + 1 if b else 0
+        if st in ("reset", "idle") and self.ones >= 50:
+            self.state, self.saw_reset = "reset", True
+            return
+        if st == "reset":
+            if b == 0 and self.saw_reset:
+                self.state = "idle"
+        elif st == "idle":
+            if b == 1:
+                self.req, self.state = [1], "req"
+        elif st == "req":
+            self.req.append(b)
+            if len(self.req) == 8:
+                r = self.req
+                ok = r[0] == 1 and r[6] == 0 and r[7] == 1 and (r[1] + r[2] + r[3] + r[4]) & 1 == r[5]
+                self.state = "trn1" if ok else "idle"
+                self.apndp, self.rnw, self.a = r[1], r[2], r[3] | r[4] << 1
+        elif st == "trn1":
+            self.ack, self.ai, self.drive, self.state = [1, 0, 0], 1, 1, "ack"
+        elif st == "ack":
+            if self.ai < 3:
+                self.drive, self.ai = self.ack[self.ai], self.ai + 1
+            elif self.rnw:
+                v = self._read_reg(self.apndp, self.a)
+                self.log.append(("read", self.apndp, self.a, v))
+                self.tx = bits_lsb(v, 32) + [bin(v).count("1") & 1]
+                self.drive, self.ti, self.state = self.tx[0], 1, "rdata"
+            else:
+                self.drive, self.state = None, "trnw"
+        elif st == "rdata":
+            if self.ti < 33:
+                self.drive, self.ti = self.tx[self.ti], self.ti + 1
+            else:
+                self.drive, self.state = None, "trnr"
+        elif st == "trnr":
+            self.state = "idle"
+        elif st == "trnw":
+            self.wbits, self.state = [], "wdata"
+        elif st == "wdata":
+            self.wbits.append(b)
+            if len(self.wbits) == 33:
+                v = sum(x << k for k, x in enumerate(self.wbits[:32]))
+                ok = (sum(self.wbits[:32]) & 1) == self.wbits[32]
+                self.log.append(("write", self.apndp, self.a, v, ok))
+                if ok:
+                    (self.ap if self.apndp else self.dp)[self.a] = v
+                self.state = "idle"
+
+
+# ------------------------------------------------------------------ MDIO (clause 22)
+def mdio_read(phy, reg):
+    hdr = [0, 1, 1, 0] + bits_msb(phy, 5) + bits_msb(reg, 5)
+    return [("w", [1] * 32), ("w", hdr), ("r", 2), ("r", 16)]
+
+
+def mdio_write(phy, reg, value):
+    hdr = [0, 1, 0, 1] + bits_msb(phy, 5) + bits_msb(reg, 5) + [1, 0] + bits_msb(value, 16)
+    return [("w", [1] * 32), ("w", hdr)]
+
+
+class MDIOPhy:
+    """Clause-22 PHY management interface: preamble, ST/OP/PHYAD/REGAD, turnaround, 16-bit data."""
+
+    def __init__(self, phyad=1, regs=None):
+        self.phyad = phyad
+        self.regs = dict(regs or {2: 0x0022, 3: 0x1622})
+        self.state, self.ones = "pre", 0
+        self.prev_clk, self.drive = 0, None
+        self.log = []
+
+    def step(self, clk, data):
+        if clk and not self.prev_clk:
+            self._rise(data)
+        self.prev_clk = clk
+
+    def _rise(self, b):
+        st = self.state
+        if st == "pre":
+            if b:
+                self.ones += 1
+            elif self.ones >= 32:
+                self.bits, self.state = [0], "hdr"
+            else:
+                self.ones = 0
+        elif st == "hdr":
+            self.bits.append(b)
+            if len(self.bits) == 14:
+                bt = self.bits
+                op = (bt[2], bt[3])
+                phy = sum(x << (4 - k) for k, x in enumerate(bt[4:9]))
+                self.reg = sum(x << (4 - k) for k, x in enumerate(bt[9:14]))
+                if bt[:2] != [0, 1] or phy != self.phyad or op not in ((1, 0), (0, 1)):
+                    self.state, self.ones = "pre", 0
+                elif op == (1, 0):
+                    self.state = "ta_r1"
+                else:
+                    self.bits, self.state = [], "wr"
+        elif st == "ta_r1":
+            self.drive, self.state = 0, "ta_r2"
+        elif st == "ta_r2":
+            v = self.regs.get(self.reg, 0)
+            self.log.append(("read", self.reg, v))
+            self.tx = bits_msb(v, 16)
+            self.drive, self.di, self.state = self.tx[0], 1, "rd"
+        elif st == "rd":
+            if self.di < 16:
+                self.drive, self.di = self.tx[self.di], self.di + 1
+            else:
+                self.drive, self.state, self.ones = None, "pre", 0
+        elif st == "wr":
+            self.bits.append(b)
+            if len(self.bits) == 18:
+                v = sum(x << (15 - k) for k, x in enumerate(self.bits[2:]))
+                self.regs[self.reg] = v
+                self.log.append(("write", self.reg, v))
+                self.state, self.ones = "pre", 0
+
+
+def bidir_line(uio_out, uio_oe, bit, device_drive):
+    """Level of a pulled-up bidirectional line on uio[bit]."""
+    if (uio_oe >> bit) & 1:
+        return (uio_out >> bit) & 1
+    return 1 if device_drive is None else device_drive
+
+
+# ------------------------------------------------------------------ PS/2
+def ps2_wave(data, half=24, bad_parity=()):
+    """Per-clock (clk, data) for device-to-host frames: start, 8 data LSB first, odd parity, stop.
+    DATA changes in the middle of the CLK-high phase; the host reads it while CLK is low."""
+    w = [(1, 1)] * (half * 4)
+    for i, b in enumerate(data):
+        par = 1 - (bin(b).count("1") & 1)
+        if i in bad_parity:
+            par ^= 1
+        bits = [0] + bits_lsb(b, 8) + [par, 1]
+        level = 1
+        for bit in bits:
+            w += [(1, level)] * (half // 2) + [(1, bit)] * (half - half // 2)
+            level = bit
+            w += [(0, bit)] * half
+        w += [(1, 1)] * (half * 4)
+    return w
+
+
+# ------------------------------------------------------------------ 1-Wire
+def crc8_maxim(data):
+    crc = 0
+    for byte in data:
+        for _ in range(8):
+            mix = (crc ^ byte) & 1
+            crc >>= 1
+            if mix:
+                crc ^= 0x8C
+            byte >>= 1
+    return crc
+
+
+def onewire_word(op, byte=0):
+    """TX word for onewire.asm: op 0 = reset, 1 = write byte, 2 = read byte."""
+    return op | ((~byte & 0xFF) << 2 if op == 1 else 0)
+
+
+class OneWireDevice:
+    """1-Wire slave (DS18B20-like ROM): presence pulse, READ ROM (0x33). Time in clocks."""
+
+    def __init__(self, rom7, clocks_per_us):
+        self.rom = list(rom7) + [crc8_maxim(rom7)]
+        self.us = clocks_per_us
+        self.t = 0
+        self.pull, self.prev_line = False, 1
+        self.fall_t = 0
+        self.mode = "idle"
+        self.events = {}
+        self.rx = []
+        self.tx = []
+        self.log = []
+
+    def step(self, master_low):
+        self.t += 1
+        t = self.t
+        self.master_low_now = master_low
+        for k in [k for k in self.events if k <= t]:
+            for ev in self.events.pop(k):
+                ev()
+        line = 0 if (master_low or self.pull) else 1
+        if self.prev_line and not line and not self.pull:          # master starts a slot
+            self.fall_t = t
+            if self.mode == "rx":
+                self._at(t + 30 * self.us, self._sample)
+            elif self.mode == "tx" and self.tx:
+                if self.tx.pop(0) == 0:
+                    self.pull = True
+                    self._at(t + 30 * self.us, self._release)
+                if not self.tx:
+                    self.mode = "idle"
+        elif not self.prev_line and line and self.mode != "presence":
+            if t - self.fall_t >= 400 * self.us:                    # reset pulse ended
+                self.log.append("reset")
+                self.mode, self.rx = "presence", []
+                self._at(t + 30 * self.us, self._pull_on)
+                self._at(t + 150 * self.us, self._presence_done)
+        self.prev_line = line
+        return self.pull
+
+    def _at(self, t, fn):
+        self.events.setdefault(t, []).append(fn)
+
+    def _pull_on(self):
+        self.pull = True
+        self.fall_t = self.t        # this low period is the device's own presence pulse
+
+    def _release(self):
+        self.pull = False
+
+    def _presence_done(self):
+        self.pull, self.mode = False, "rx"
+
+    def _sample(self):
+        line_low = self.master_low_now
+        self.rx.append(0 if line_low else 1)
+        if len(self.rx) == 8:
+            cmd = sum(b << k for k, b in enumerate(self.rx))
+            self.log.append(("cmd", cmd))
+            self.rx = []
+            if cmd == 0x33:
+                self.mode = "tx"
+                self.tx = [b for byte in self.rom for b in bits_lsb(byte, 8)]
+
+
+# ------------------------------------------------------------------ SPI controller (for spi_target)
+def spi_controller_wave(transactions, half=8):
+    """Mode-0 controller. Returns (pins per clock as (mosi, sck, cs_n), rising-edge clock indices)."""
+    w, rises = [(0, 0, 1)] * (half * 4), []
+    for tx in transactions:
+        w += [(0, 0, 0)] * half
+        for byte in tx:
+            for bit in bits_msb(byte, 8):
+                w += [(bit, 0, 0)] * half
+                rises.append(len(w))
+                w += [(bit, 1, 0)] * half
+        w += [(0, 0, 0)] * half + [(0, 0, 1)] * (half * 4)
+    return w, rises
+
+
+# ------------------------------------------------------------------ IR (NEC)
+def nec_words(addr, cmd):
+    """TX words for ir_tx.asm (lengths in 38 kHz carrier cycles)."""
+    seq = [(1, 342), (0, 171)]
+    for byte in (addr, ~addr & 0xFF, cmd, ~cmd & 0xFF):
+        for bit in bits_lsb(byte, 8):
+            seq += [(1, 21), (0, 64 if bit else 21)]
+    seq.append((1, 21))
+    return [(mark << 15) | (n - 1) for mark, n in seq]
+
+
+class IRReceiver:
+    """38 kHz IR receiver module: output low while carrier pulses are present."""
+
+    def __init__(self, window):
+        self.window, self.t, self.last = window, 0, -10 ** 9
+
+    def step(self, led):
+        self.t += 1
+        if led:
+            self.last = self.t
+        return 0 if self.t - self.last < self.window else 1
+
+
+def nec_decode(durations):
+    """durations: alternating low/high from pulse_capture.asm, starting with the leader mark."""
+    unit = durations[0] / 16
+    assert 7 * unit < durations[1] < 9 * unit, "no NEC leader space"
+    bits = [1 if durations[3 + 2 * i] > 2 * unit else 0 for i in range(32)]
+    b = [sum(bits[8 * j + k] << k for k in range(8)) for j in range(4)]
+    assert b[1] == ~b[0] & 0xFF and b[3] == ~b[2] & 0xFF, f"NEC check bytes wrong: {b}"
+    return b[0], b[2]
+
+
+# ------------------------------------------------------------------ Manchester
+def manchester_frame(payload, preamble=2, sfd=0xD5):
+    return [0x55] * preamble + [sfd] + list(payload) + [0x00, 0x00]   # trailing bytes flush RX
+
+
+def manchester_find(bits, sfd=0xD5, nbytes=0):
+    """Find the SFD in a decoded LSB-first bit stream; return the following nbytes."""
+    pat = bits_lsb(sfd, 8)
+    for i in range(len(bits) - 8):
+        if bits[i:i + 8] == pat:
+            s = i + 8
+            return [sum(bits[s + 8 * j + k] << k for k in range(8)) for j in range(nbytes)]
+    raise AssertionError("SFD not found")
+
+
+def manchester_decode_wave(samples, half):
+    """Independent decoder: lock on the first edge (a mid-bit edge of the preamble), then
+    read the level in the middle of every second half-bit."""
+    t0 = next(i for i in range(1, len(samples)) if samples[i] != samples[i - 1])
+    bits, t = [], t0 + half // 2
+    while t < len(samples):
+        bits.append(samples[t])
+        t += 2 * half
+    return bits
+
+
+# ------------------------------------------------------------------ UART with parity
+def uart_wave_parity(data, period, odd=False, idle=64, gap=None, bad_parity=()):
+    gap = period * 2 if gap is None else gap
+    w = [1] * idle
+    for i, b in enumerate(data):
+        par = (bin(b).count("1") + int(odd)) & 1
+        if i in bad_parity:
+            par ^= 1
+        for bit in [0] + bits_lsb(b, 8) + [par, 1]:
+            w += [bit] * period
+        w += [1] * gap
+    return w + [1] * (period * 4)
+
+
+def uart_decode_parity(samples, period):
+    """Returns [(byte, parity_bit)] for 8-data + parity + stop frames."""
+    out, i, n = [], 0, len(samples)
+    while i < n and samples[i] == 0:
+        i += 1
+    while True:
+        while i < n and samples[i] == 1:
+            i += 1
+        if i >= n:
+            break
+        mid = i + period // 2
+        if mid + period * 10 >= n:
+            break
+        bits = [samples[mid + period * (k + 1)] for k in range(9)]
+        assert samples[mid + period * 10] == 1, "framing error"
+        out.append((sum(bits[k] << k for k in range(8)), bits[8]))
+        i = mid + period * 10
+    return out

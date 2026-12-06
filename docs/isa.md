@@ -304,18 +304,34 @@ OUT/IN/side-set mechanics as SPI.
 8 MHz ticks, i.e. CLKDIV = 7.5 at 60 MHz (fractional divider). One TX word per color
 byte; an empty FIFO holds the line low, which latches the LEDs.
 
-### 10.8 Protocol coverage summary
+### 10.8 Batch A programs
 
-| Protocol | Program | Instr. | Verified against |
-|---|---|---|---|
-| UART TX 8N1 | uart_tx.asm | 4 | reference decoder (model, lockstep, full chip over SPI) |
-| UART RX 8N1 | uart_rx.asm | 10 | waveform generator incl. framing error |
-| SPI mode 0 streaming | spi_mode0.asm | 2 | loopback (model, lockstep, full chip) |
-| SPI modes 0–3 + CS | spi_modeN_cs.asm | 12 | behavioral SPI target, all 4 modes |
-| I2C controller | i2c_controller.asm | 23 | behavioral target (stretching) + third-party RTL `i2cSlave` |
-| JTAG | jtag.asm | 2 | IEEE 1149.1 TAP model (IDCODE read) |
-| WS2812 | ws2812.asm | 4 | pulse-width decoder |
-| CRC-8/16 streaming | crc_stream.asm | 4 | CRC-8/SMBUS check value 0xF4 |
+- **`bidir_shift.asm` (SWD and MDIO, 14 instructions).** Generic clocked bidirectional
+  shifter. The host sends segments: a header word (`[0]` write/read, `[5:1]` bit count - 1)
+  followed by data words for writes; each read segment returns one RX word with the bits in
+  `[15:16-n]`. SWD (request, turnaround, ACK, data, parity) and MDIO clause 22 (preamble,
+  ST/OP/PHYAD/REGAD, turnaround, data) are both built from these segments by the host.
+- **`ps2_rx.asm` (11).** Follows the device clock. Odd parity is checked by the CRC unit in
+  1-bit mode (`CRC_WIDTH=1`, `CRC_POLY=1`): the XOR of all 11 frame bits must be 0.
+- **`onewire.asm` (27).** 2 µs tick. Ops: reset + presence, write byte (sent inverted, so a
+  `1` bit holds the line low via `OUT pindirs`), read byte. The CRC unit (Dallas CRC-8,
+  `CRC_POLY=0x31`) snoops read bits and is cleared on each bus reset; the CRC over a ROM code
+  including its CRC byte is 0.
+- **`spi_target.asm` (14).** Mode 0, follows SCK (SCK <= f_clk / 12), CS_N aborts a byte,
+  replies from the TX FIFO (0xFF when empty).
+- **`ir_tx.asm` (9) and `pulse_capture.asm` (13).** Mark/space words with a 38 kHz, 1/3-duty
+  carrier; the capture program measures low/high lengths, which the host decodes (NEC).
+- **`manchester_tx.asm` / `manchester_rx.asm` (6 + 6).** IEEE 802.3 convention, 8-tick half
+  bits. The receiver locks on mid-bit edges and skips boundary edges by waiting 3/4 bit.
+- **UART variants.** `uart_tx_parity.asm` / `uart_rx_parity.asm` use the CRC unit as a
+  parity generator / checker (`CRC_INIT` 0 = even, 1 = odd). `uart_tx_rs485.asm` drives a
+  DE pin one bit before the first start bit until one bit after the last stop bit.
+
+### 10.9 Protocol coverage summary
+
+See the protocol table in README.md (kept as the single up-to-date list). Every protocol is
+verified against an independent reference device in `model/protocols.py`, in the golden model
+and in RTL lockstep.
 
 ## 11. Area
 
@@ -324,7 +340,7 @@ Measured (Yosys + IHP sg13g2 typical library, flop-based IMEM):
 | Engines | Cell area | Cells | Result in 8x4 (≈1.0 mm²) |
 |---|---|---|---|
 | 4 | ~487,000 µm² | 29.8K | fails global placement at 60% target density |
-| 2 | ~248,000 µm² | 15.0K | chosen for silicon |
+| 2 | ~248,000 µm² | 15.0K | chosen for silicon: 27.6 % utilisation after place and route |
 
 About 4,000 of the 4-engine flops come from IMEM and FIFOs; IHP's only flop is a
 reset flop (`dfrbpq`), so flop storage dominates area. An SRAM-macro IMEM would be
@@ -347,16 +363,27 @@ If over budget: drop to 2 engines, or move IMEM to an IHP SRAM macro.
 
 ## 12. Timing
 
-Clock target 60 MHz (16.67 ns; the demo board's RP2350 can supply 60 or 40 MHz).
-Pre-layout estimate, IHP sg13g2 libraries, logic only (no wires):
+Clock options on the demo board (RP2350 at 120 MHz, integer division): 60, 40 or 30 MHz.
+
+Pre-layout logic delay (IHP sg13g2 libraries, no wires):
 
 | Corner | Before optimization | After | Fix |
 |---|---|---|---|
 | typ 1.20 V 25 °C | 28.5 ns | 10.3 ns | left-aligned CRC, CRC stream taken from OSR, CRC pipelined one clock, end-select instead of per-step mux |
 | slow 1.08 V 125 °C | 45.4 ns | 16.7 ns | (same) |
 
-Expected: 60 MHz at typical conditions; 40 MHz guaranteed across corners.
-Post-layout numbers come from the LibreLane STA reports (to be filled in).
+Post-layout STA (LibreLane):
+
+| Run | CLOCK_PERIOD | fast slack | typ slack | slow slack | Result |
+|---|---|---|---|---|---|
+| 60 MHz attempt | 16.667 ns | +6.1 ns | +0.3 ns | -9.3 ns | failed setup in the slow corner only |
+| **sign-off** | **33.333 ns** | +21.0 ns | +17.2 ns | +7.7 ns | **all corners met, hold met** |
+
+Fmax at sign-off: fast ~81 MHz, typical ~62 MHz, slow ~39 MHz. The chip is specified at
+30 MHz across corners and runs at 60 MHz in typical conditions.
+
+Utilisation 27.6 % (23,307 cells, 2,127 flip-flops, about 2,000 hold-fix delay cells).
+Remaining warnings: max-slew (80, slow corner) and max-cap (36) violations, to be reduced.
 
 ## 13. Open decisions
 

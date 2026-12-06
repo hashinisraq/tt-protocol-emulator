@@ -21,19 +21,34 @@ Full specification: [docs/isa.md](docs/isa.md)
 
 ## Supported protocols
 
-| Protocol | Program | Instructions | Verified against |
+| Protocol | Program | Instr. | Verified against |
 |---|---|---|---|
 | UART TX 8N1 | [uart_tx.asm](programs/uart_tx.asm) | 4 | independent decoder (model, RTL lockstep, full chip over SPI) |
 | UART RX 8N1 | [uart_rx.asm](programs/uart_rx.asm) | 10 | waveform generator, incl. framing-error recovery |
-| SPI mode 0, streaming | [spi_mode0.asm](programs/spi_mode0.asm) | 2 | loopback (model, lockstep, full chip) |
-| SPI modes 0–3 + chip select | [spi_mode{0..3}_cs.asm](programs/) | 12 | behavioral SPI target, all four modes |
+| UART 8E1/8O1 TX + RX | [uart_tx_parity.asm](programs/uart_tx_parity.asm), [uart_rx_parity.asm](programs/uart_rx_parity.asm) | 7 + 15 | decoder and generator incl. parity-error injection (parity from the CRC unit) |
+| UART + RS-485 driver enable | [uart_tx_rs485.asm](programs/uart_tx_rs485.asm) | 12 | DE timing checked against the TX waveform |
+| SPI controller mode 0, streaming | [spi_mode0.asm](programs/spi_mode0.asm) | 2 | loopback (model, lockstep, full chip) |
+| SPI controller modes 0-3 + CS | [spi_mode{0..3}_cs.asm](programs/) | 12 | behavioral SPI target, all four modes |
+| SPI target | [spi_target.asm](programs/spi_target.asm) | 14 | mode-0 controller model |
 | I2C controller | [i2c_controller.asm](programs/i2c_controller.asm) | 23 | behavioral target with clock stretching **and** third-party RTL target (OpenCores `i2cSlave`) |
+| SWD (ARM debug) | [bidir_shift.asm](programs/bidir_shift.asm) | 14 | SW-DP model: line reset, DPIDR read, CTRL/STAT power-up, AP access, parity |
+| MDIO (Ethernet PHY) | [bidir_shift.asm](programs/bidir_shift.asm) | 14 | clause-22 PHY model: read/write, turnaround |
 | JTAG | [jtag.asm](programs/jtag.asm) | 2 | IEEE 1149.1 TAP model (IDCODE read) |
+| 1-Wire | [onewire.asm](programs/onewire.asm) | 27 | DS18B20-style device: reset/presence, READ ROM, Dallas CRC-8 checked by the CRC unit |
+| PS/2 (device to host) | [ps2_rx.asm](programs/ps2_rx.asm) | 11 | keyboard waveform incl. parity-error injection (parity from the CRC unit) |
+| NEC infrared TX | [ir_tx.asm](programs/ir_tx.asm) | 9 | 38 kHz carrier into an IR-receiver model, decoded by the capture program |
+| Pulse capture / NEC RX | [pulse_capture.asm](programs/pulse_capture.asm) | 13 | NEC frame decode from captured mark/space lengths |
+| Manchester TX + RX | [manchester_tx.asm](programs/manchester_tx.asm), [manchester_rx.asm](programs/manchester_rx.asm) | 6 + 6 | loopback plus an independent waveform decoder |
 | WS2812 / NeoPixel | [ws2812.asm](programs/ws2812.asm) | 4 | pulse-width decoder (800 kHz, fractional divider) |
 | CRC-8/16 streaming | [crc_stream.asm](programs/crc_stream.asm) | 4 | CRC-8/SMBUS check value |
 
-JTAG and WS2812 are protocols the hardware was **not** designed for - they reuse the
-same OUT/IN/side-set mechanics.
+Flexibility highlights:
+
+- **One program, two protocols**: SWD and MDIO both run `bidir_shift.asm`; the host builds the frames.
+- **Hardware reused for jobs it was not designed for**: the CRC unit in 1-bit mode is a
+  running XOR, which checks PS/2 and UART parity and generates UART parity bits.
+- JTAG, SWD, MDIO, 1-Wire, PS/2, IR and Manchester all run on hardware with no
+  protocol-specific logic.
 
 ## Pinout
 
@@ -61,7 +76,8 @@ same OUT/IN/side-set mechanics.
 The RTL is checked **cycle by cycle** against a Python golden model (`model/sim.py`):
 every clock compares pins, flags, host read data and every engine register.
 
-- **Directed lockstep tests**: all protocols above, CRC, flags, host STEP/EXEC
+- **Directed lockstep tests**: every protocol above against an independent reference
+  device (`model/protocols.py`), plus CRC, flags and host STEP/EXEC
 - **Concurrency**: UART TX on engine 0 and I2C on engine 1 running simultaneously
   (lockstep, and full chip over SPI incl. gate level)
 - **Constrained-random lockstep**: random programs, configs, pin activity and host
@@ -98,13 +114,18 @@ python3 model/asm.py programs/uart_tx.asm
 
 ## Implementation results
 
+Final Tiny Tapeout / LibreLane run: `gds`, `precheck` (10/10) and gate-level tests (4/4) pass.
+
 | Item | Value |
 |---|---|
 | Process / area | IHP SG13CMOS5L, 8x4 tiles (about 1.0 mm²) |
 | Engines | 2 (4 exceeded 8x4 placement density, see [docs/isa.md §11](docs/isa.md)) |
-| Clock (sign-off) | 30 MHz, all corners (CLOCK_PERIOD 33.333 ns) |
-| Fmax per corner (post-layout STA) | fast 95 MHz, typical 61 MHz, slow 38.6 MHz |
-| Post-layout utilisation | *pending* |
+| Utilisation | 27.6 % (23,307 cells, 2,127 flip-flops) |
+| Clock (sign-off) | 30 MHz, all corners (CLOCK_PERIOD 33.333 ns), hold met in all corners |
+| Setup slack at 30 MHz | fast +21.0 ns, typical +17.2 ns, slow +7.7 ns |
+| Fmax per corner | fast ~81 MHz, typical ~62 MHz, slow ~39 MHz |
+
+![Layout](docs/layout.jpg)
 
 ## Credits
 
