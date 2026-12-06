@@ -100,10 +100,11 @@ python3 model/asm.py programs/uart_tx.asm
 
 | Item | Value |
 |---|---|
-| Process / area | IHP SG13CMOS5L, 8x4 tiles (≈1.0 mm²) |
-| Engines | 2 (4 exceeded 8x4 placement density - see [docs/isa.md §11](docs/isa.md)) |
-| Clock target | 60 MHz (pre-layout logic delay 10.3 ns typical) |
-| Post-layout timing / utilisation | *pending GDS run* |
+| Process / area | IHP SG13CMOS5L, 8x4 tiles (about 1.0 mm²) |
+| Engines | 2 (4 exceeded 8x4 placement density, see [docs/isa.md §11](docs/isa.md)) |
+| Clock (sign-off) | 40 MHz, all corners (CLOCK_PERIOD 25 ns) |
+| Clock (measured at 60 MHz) | typical and fast corners met; slow corner (1.08 V, 125 °C) failed setup |
+| Post-layout utilisation | *pending* |
 
 ## Credits
 
