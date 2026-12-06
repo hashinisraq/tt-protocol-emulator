@@ -1,0 +1,279 @@
+# Protocol Emulator ISA — Spec v0.1
+
+Project: `tt_um_hashinisraq_protoemu` · Target: Tiny Tapeout IHP CMOS5L, 8x4 tiles
+Status: v0.1 decisions locked — 16-bit data, 4 engines (fallback 2), 32-bit host frames.
+Golden model: `model/sim.py` is the executable reference for every rule below.
+
+---
+
+## 1. Overview
+
+The chip contains **N programmable engines** (baseline N = 4). Each engine is a tiny
+processor that runs a short program (≤ 32 instructions) and controls pins with
+cycle-exact timing. Protocols (UART, SPI, I2C, …) are programs, not hardware.
+
+A host (RP2350 on the demo board) talks to the chip over a fixed SPI link to:
+load programs, write config registers, push/pull data through FIFOs, and debug.
+
+Design principles:
+1. **One instruction = one tick** (plus optional delay). Timing is fully deterministic.
+2. **Bit timing comes from a per-engine clock divider**, so programs stay short.
+3. **Generic helpers, not protocol blocks** (CRC unit, flags; line coder = stretch).
+4. **Observable for verification**: host can read PC/X/Y, single-step, force-execute.
+
+---
+
+## 2. Programmer-visible state (per engine)
+
+| Name | Width | Description |
+|---|---|---|
+| PC | 5 | Program counter (0–31) |
+| X, Y | 16 | Scratch registers / loop counters |
+| OSR | 16 | Output shift register (data → pins) |
+| ISR | 16 | Input shift register (pins → data) |
+| OSR_CNT, ISR_CNT | 5 | Bits shifted out / in since last reload |
+| TX FIFO | 4 × 16 | Host → engine |
+| RX FIFO | 4 × 16 | Engine → host |
+| CRC | 16 | CRC accumulator (helper unit) |
+| IMEM | 32 × 16 | Instruction memory |
+
+Shared between engines: **FLAGS[7:0]** (sync between engines, readable by host).
+
+---
+
+## 3. Instruction format (16 bits)
+
+```
+ 15   13 12        8 7                 0
++-------+-----------+-------------------+
+|  OP   |  SD (5)   |    ARGS (8)       |
++-------+-----------+-------------------+
+```
+
+- **OP** (3 bits): opcode, see §4
+- **SD** (5 bits): side-set + delay, see §5
+- **ARGS** (8 bits): opcode-specific
+
+---
+
+## 4. Instructions
+
+| OP | Mnemonic | ARGS layout | Summary |
+|---|---|---|---|
+| 000 | `JMP` | cond[7:5] addr[4:0] | Conditional jump |
+| 001 | `WAIT` | pol[7] src[6:5] idx[4:0] | Stall until condition true |
+| 010 | `IN` | src[7:5] count[4:0] | Shift `count` bits from src into ISR |
+| 011 | `OUT` | dst[7:5] count[4:0] | Shift `count` bits from OSR to dst |
+| 100 | `PUSH`/`PULL` | dir[7] if[6] blk[5] — | Move ISR→RX FIFO / TX FIFO→OSR |
+| 101 | `MOV` | dst[7:5] op[4:3] src[2:0] | Copy with optional invert/bit-reverse |
+| 110 | `SET` | dst[7:5] data[4:0] | Write 5-bit immediate |
+| 111 | `SYS` | sub[7:5] — idx[2:0] | Flags, CRC control |
+
+`count` = 1–16 (encoding 0 means 16).
+
+### 4.1 JMP cond
+
+| cond | Syntax | Jump if |
+|---|---|---|
+| 000 | (none) | always |
+| 001 | `!x` | X == 0 |
+| 010 | `x--` | X != 0, then X = X − 1 (decrement always) |
+| 011 | `!y` | Y == 0 |
+| 100 | `y--` | Y != 0, then Y = Y − 1 |
+| 101 | `x!=y` | X != Y |
+| 110 | `pin` | JMP_PIN is high |
+| 111 | `!osre` | OSR not empty (OSR_CNT < PULL_THRESH) |
+
+### 4.2 WAIT pol, src, idx
+
+| src | Syntax | Waits for |
+|---|---|---|
+| 00 | `pin n` | pin (IN_BASE + n) == pol |
+| 01 | `gpio n` | absolute engine pin n == pol |
+| 10 | `flag n` | FLAGS[n] == pol (if pol=1, flag auto-clears on match) |
+| 11 | — | reserved |
+
+### 4.3 IN src / OUT dst / MOV / SET operands
+
+| Code | IN src | OUT dst | MOV dst | MOV src | SET dst |
+|---|---|---|---|---|---|
+| 000 | PINS | PINS | PINS | PINS | PINS |
+| 001 | X | X | X | X | X |
+| 010 | Y | Y | Y | Y | Y |
+| 011 | NULL (zeros) | NULL (discard) | PINDIRS | NULL | — |
+| 100 | ISR | PINDIRS | CRC (load) | STATUS | PINDIRS |
+| 101 | OSR | PC | PC | ISR | — |
+| 110 | CRC | ISR | ISR | OSR | — |
+| 111 | — | — | OSR | CRC | — |
+
+MOV op: `00` none, `01` invert (`~`), `10` bit-reverse (`::`), `11` reserved.
+STATUS = all ones if TX FIFO empty, else zeros.
+
+### 4.4 PUSH / PULL
+
+- `PUSH [iffull] [block|noblock]` — dir=0. ISR → RX FIFO, ISR cleared.
+  `iffull`: only if ISR_CNT ≥ PUSH_THRESH. `block`: stall while RX FIFO full.
+- `PULL [ifempty] [block|noblock]` — dir=1. TX FIFO → OSR.
+  `ifempty`: only if OSR_CNT ≥ PULL_THRESH. `noblock` on empty FIFO: OSR ← X.
+
+### 4.5 SYS sub-ops
+
+| sub | Syntax | Action |
+|---|---|---|
+| 000 | `flag set n` | FLAGS[n] = 1 |
+| 001 | `flag clr n` | FLAGS[n] = 0 |
+| 010 | `crc reset` | CRC = CRC_INIT |
+| 011 | `crc on` | CRC snoops shifted bits (OUT or IN, per CRC_CFG) |
+| 100 | `crc off` | stop snooping |
+| 101 | `irq` | set host-visible IRQ bit for this engine |
+| 110–111 | — | reserved |
+
+---
+
+## 5. Side-set and delay (SD field)
+
+Config: `SIDE_COUNT` (0–2 pins), `SIDE_OPT` (0/1).
+
+| SIDE_OPT | SD bit usage |
+|---|---|
+| 0 | top SIDE_COUNT bits = side values, rest = delay |
+| 1 | SD[4] = side enable, next SIDE_COUNT bits = side values, rest = delay |
+
+Examples: SIDE_COUNT=0 → delay 0–31. SIDE_COUNT=1, OPT=1 → delay 0–7.
+Side-set pins update **when the instruction issues**, even if it then stalls.
+Delay ticks start **after** a stall resolves.
+
+Assembler syntax: `OUT pins, 1  side 0 [3]`
+
+---
+
+## 6. Execution model
+
+- Engine advances only on its **tick**: fractional clock divider
+  `tick_rate = f_clk / (CLKDIV_INT + CLKDIV_FRAC/256)`.
+- Each instruction takes **1 + delay** ticks unless stalled.
+- Stalls: `WAIT`, blocking `PUSH`/`PULL`, autopull with empty FIFO, autopush with full FIFO.
+- **Wrap**: after executing the instruction at WRAP_TOP, PC ← WRAP_BOTTOM (zero cost).
+- **Autopull/autopush**: when enabled, OSR refills / ISR flushes automatically at threshold.
+- Pin conflicts: if two engines drive the same pin, the higher-numbered engine wins.
+- Inputs pass through a 2-flop synchronizer (2-cycle latency, documented in timing).
+
+---
+
+## 7. Config registers (per engine, 16-bit, written by host)
+
+| Addr | Name | Fields |
+|---|---|---|
+| 0x0 | CLKDIV_INT | [15:0] integer divider (0 = 65536) |
+| 0x1 | CLKDIV_FRAC | [7:0] fractional part /256 |
+| 0x2 | PINCTRL0 | OUT_BASE[4:0] OUT_COUNT[9:5] IN_BASE[14:10] |
+| 0x3 | PINCTRL1 | SET_BASE[4:0] SET_COUNT[7:5] SIDE_BASE[12:8] SIDE_COUNT[14:13] SIDE_OPT[15] |
+| 0x4 | EXECCTRL | JMP_PIN[4:0] OUT_SHR[5] IN_SHR[6] AUTOPULL[7] AUTOPUSH[8] SIDE_PINDIR[9] |
+| 0x5 | THRESH | PULL_THRESH[4:0] PUSH_THRESH[9:5] |
+| 0x6 | WRAP | WRAP_BOTTOM[4:0] WRAP_TOP[9:5] |
+| 0x7 | CRC_POLY | [15:0] polynomial (normal form) |
+| 0x8 | CRC_INIT | [15:0] initial value |
+| 0x9 | CRC_CFG | WIDTH[4:0] (1–16) REFLECT[5] SNOOP_SRC[6] (0=OUT, 1=IN) |
+| 0xA | LINECODE | MODE[1:0] (none/NRZI/Manchester) STUFF_N[5:2] (0=off) — *stretch* |
+
+OUT_SHR / IN_SHR: 1 = shift right (LSB first), 0 = shift left (MSB first).
+
+---
+
+## 8. Pin map (engine pin index → chip pin)
+
+| Engine pin | Chip pin | Direction |
+|---|---|---|
+| 0–4 | ui[3]–ui[7] | input only |
+| 5–11 | uo[0]–uo[6] | output only |
+| 12–19 | uio[0]–uio[7] | bidirectional (open-drain capable via PINDIRS) |
+| — | ui[0..2], uo[7] | reserved: host SPI (SCK, CS_N, MOSI, MISO) |
+
+---
+
+## 9. Host interface (SPI target, mode 0, 32-bit frames, MSB first)
+
+```
+ 31  28 27  24 23     16 15             0
++------+------+---------+----------------+
+| CMD  | ENG  |  ADDR   |     DATA       |
++------+------+---------+----------------+
+```
+
+| CMD | Name | Action |
+|---|---|---|
+| 0x1 | WR_IMEM | IMEM[ENG][ADDR] = DATA |
+| 0x2 | WR_CFG | CFG[ENG][ADDR] = DATA |
+| 0x3 | WR_TXF | push DATA into TX FIFO of ENG |
+| 0x4 | RD_RXF | pop RX FIFO of ENG (returned on next frame) |
+| 0x5 | RD_STATUS | [3:0] TX FIFO full, [7:4] RX FIFO not empty, [11:8] IRQ (per engine) |
+| 0x6 | CTRL | DATA[3:0] enable mask, [7:4] restart (PC←0, clear state) |
+| 0x7 | EXEC | force-execute DATA as one instruction on ENG (debug) |
+| 0x8 | STEP | advance ENG by one instruction while disabled (debug) |
+| 0x9 | RD_DBG | ADDR 0=PC, 1=X, 2=Y, 3=OSR, 4=ISR, 5=CRC, 6=FLAGS (returned on next frame) |
+
+Read data is shifted out on MISO during the **following** frame.
+
+---
+
+## 10. Example programs
+
+### 10.1 UART TX (8N1)
+
+Config: CLKDIV = f_clk / (8 × baud) → 60 MHz / (8 × 115200) = 65.10
+SIDE_COUNT=1, SIDE_OPT=1, SIDE_BASE = OUT_BASE = TX pin, OUT_SHR=1 (LSB first)
+
+```
+.side_set 1 opt
+.wrap_target
+    PULL  block      side 1 [7]   ; stop bit / idle high, get byte
+    SET   x, 7       side 0 [7]   ; start bit, 8 ticks
+bitloop:
+    OUT   pins, 1                 ; data bit
+    JMP   x--, bitloop      [6]   ; 1 + 7 = 8 ticks per bit
+.wrap
+```
+
+### 10.2 SPI controller, mode 0 (full duplex, 8-bit)
+
+Config: SIDE_COUNT=1 (SCK), OUT_BASE=MOSI, IN_BASE=MISO,
+AUTOPULL=1, AUTOPUSH=1, PULL_THRESH=PUSH_THRESH=8, OUT_SHR=IN_SHR=0 (MSB first)
+
+```
+.side_set 1
+.wrap_target
+    OUT   pins, 1   side 0 [1]    ; MOSI changes while SCK low
+    IN    pins, 1   side 1 [1]    ; SCK rises, sample MISO
+.wrap
+```
+
+SCK = tick_rate / 4. CS handled by a second engine or a SET wrapper (v0.2).
+
+### 10.3 I2C controller
+
+Uses PINDIRS for open-drain (SET pindirs 1 = pull low, 0 = release).
+`WAIT gpio scl 1` implements clock stretching. Full program: week 3.
+
+---
+
+## 11. Area estimate (4 engines, flop-based IMEM)
+
+| Block | Est. cells |
+|---|---|
+| IMEM 4 × 32 × 16 flops + read mux | ~9K |
+| 4 engine cores (regs, decode, shifters, divider) | ~8K |
+| FIFOs 4 × 2 × 4 × 16 | ~4K |
+| CRC units ×4 | ~1K |
+| Host SPI + config + pin mux | ~3K |
+| **Total** | **~25K of ~32K budget** |
+
+If over budget: drop to 2 engines, or move IMEM to an IHP SRAM macro.
+
+---
+
+## 12. Open decisions
+
+1. Engines: 4 (baseline) vs 2 (fallback if area/timing fails).
+2. Data width: 16 bits (chosen for area) vs 32.
+3. Line coder + bit stuffing (USB/10BASE-T helpers): stretch, after core is hardened.
+4. IMEM: flops first; SRAM only if area forces it.

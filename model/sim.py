@@ -1,0 +1,438 @@
+"""Cycle-accurate golden model of the protocol emulator (spec v0.1, docs/isa.md).
+
+One call to Chip.step() == one rising edge of clk. The RTL must match this model
+cycle for cycle (pins, PC, X, Y, OSR, ISR, FIFOs, CRC, FLAGS).
+
+Timing rules modelled here (RTL must follow):
+  * Inputs pass a 2-flop synchronizer: engines see pad values from 2 cycles earlier.
+  * Each engine advances only on its divider tick: tick when acc+256 >= div.
+  * Side-set is applied when an instruction issues, even if it then stalls.
+  * Delay ticks start after the instruction completes (not while stalled).
+  * FLAGS written in cycle c are visible to all engines in cycle c+1;
+    if engines write the same flag in one cycle, the higher engine index wins.
+  * Pin conflicts: the highest engine index that has ever driven a pin owns it.
+"""
+from collections import deque
+
+MASK16 = 0xFFFF
+NPINS = 20
+FIFO_DEPTH = 4
+
+# Host commands (spec section 9)
+WR_IMEM, WR_CFG, WR_TXF, RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG = range(1, 10)
+
+# Config fields: name -> (register, lsb, width)   (spec section 7)
+CFG_FIELDS = {
+    "clkdiv_int":  (0, 0, 16), "clkdiv_frac": (1, 0, 8),
+    "out_base":    (2, 0, 5),  "out_count":   (2, 5, 5),  "in_base":    (2, 10, 5),
+    "set_base":    (3, 0, 5),  "set_count":   (3, 5, 3),  "side_base":  (3, 8, 5),
+    "side_count":  (3, 13, 2), "side_opt":    (3, 15, 1),
+    "jmp_pin":     (4, 0, 5),  "out_shr":     (4, 5, 1),  "in_shr":     (4, 6, 1),
+    "autopull":    (4, 7, 1),  "autopush":    (4, 8, 1),  "side_pindir": (4, 9, 1),
+    "pull_thresh": (5, 0, 5),  "push_thresh": (5, 5, 5),
+    "wrap_bottom": (6, 0, 5),  "wrap_top":    (6, 5, 5),
+    "crc_poly":    (7, 0, 16), "crc_init":    (8, 0, 16),
+    "crc_width":   (9, 0, 5),  "crc_reflect": (9, 5, 1),  "crc_snoop_in": (9, 6, 1),
+    "linecode":    (10, 0, 2), "stuff_n":     (10, 2, 4),
+}
+N_CFG_REGS = 11
+
+
+def bitrev16(v):
+    return int(f"{v & MASK16:016b}"[::-1], 2)
+
+
+class Engine:
+    def __init__(self, idx, chip):
+        self.idx, self.chip = idx, chip
+        self.imem = [0] * 32
+        self.regs = [0] * N_CFG_REGS
+        self.regs[0] = 1                      # CLKDIV_INT = 1 -> tick every clock
+        self.enabled = False
+        self.txf, self.rxf = deque(), deque()
+        self.restart()
+
+    # ---------- state ----------
+    def restart(self):
+        self.pc = 0
+        self.x = self.y = 0
+        self.osr, self.osr_cnt = 0, 16        # empty
+        self.isr, self.isr_cnt = 0, 0
+        self.delay = 0
+        self.acc = 0
+        self.crc, self.crc_on = 0, False
+        self.irq = False
+        self.txf.clear()
+        self.rxf.clear()
+
+    def f(self, name):
+        r, lsb, w = CFG_FIELDS[name]
+        return (self.regs[r] >> lsb) & ((1 << w) - 1)
+
+    @property
+    def clkdiv(self):
+        return (self.f("clkdiv_int") or 65536) * 256 + self.f("clkdiv_frac")
+
+    @property
+    def pull_thresh(self):
+        return min(self.f("pull_thresh") or 16, 16)
+
+    @property
+    def push_thresh(self):
+        return min(self.f("push_thresh") or 16, 16)
+
+    @property
+    def crc_mask(self):
+        return (1 << (self.f("crc_width") or 16)) - 1
+
+    # ---------- helpers ----------
+    def read_pins(self, base, n):
+        v = 0
+        for i in range(n):
+            v |= self.chip.pin_in((base + i) % NPINS) << i
+        return v
+
+    def crc_feed(self, bit):
+        w = self.f("crc_width") or 16
+        top = (self.crc >> (w - 1)) & 1
+        self.crc = (self.crc << 1) & self.crc_mask
+        if top ^ bit:
+            self.crc ^= self.f("crc_poly") & self.crc_mask
+
+    def shift_out(self, n):
+        mask = (1 << n) - 1
+        if self.f("out_shr"):
+            data = self.osr & mask
+            self.osr >>= n
+            wire = [(data >> i) & 1 for i in range(n)]
+        else:
+            data = (self.osr >> (16 - n)) & mask
+            self.osr = (self.osr << n) & MASK16
+            wire = [(data >> (n - 1 - i)) & 1 for i in range(n)]
+        self.osr_cnt = min(16, self.osr_cnt + n)
+        if self.crc_on and not self.f("crc_snoop_in"):
+            for b in wire:
+                self.crc_feed(b)
+        return data
+
+    def shift_in(self, v, n):
+        v &= (1 << n) - 1
+        if self.f("in_shr"):
+            self.isr = ((self.isr >> n) | (v << (16 - n))) & MASK16
+        else:
+            self.isr = ((self.isr << n) | v) & MASK16
+        self.isr_cnt = min(16, self.isr_cnt + n)
+        if self.crc_on and self.f("crc_snoop_in"):
+            for i in range(n):
+                self.crc_feed((v >> i) & 1)
+
+    # ---------- clocking ----------
+    def clock(self):
+        if not self.enabled:
+            return
+        self.acc += 256
+        if self.acc < self.clkdiv:
+            return
+        self.acc -= self.clkdiv
+        self.tick()
+
+    def tick(self, forced=None):
+        if forced is None and self.delay > 0:
+            self.delay -= 1
+            return
+        instr = forced if forced is not None else self.imem[self.pc]
+        op, sd, args = instr >> 13, (instr >> 8) & 0x1F, instr & 0xFF
+
+        sc, sopt = self.f("side_count"), self.f("side_opt")
+        dbits = 5 - sc - sopt
+        delay = sd & ((1 << dbits) - 1)
+        if sc and (not sopt or (sd >> 4) & 1):
+            sv = (sd >> dbits) & ((1 << sc) - 1)
+            self.chip.drive(self.idx, self.f("side_base"), sc, sv, dirs=self.f("side_pindir"))
+
+        stalled, next_pc = self.execute(op, args)
+        if stalled:
+            return
+        if forced is not None:
+            if next_pc is not None:
+                self.pc = next_pc
+            return
+        self.delay = delay
+        if next_pc is not None:
+            self.pc = next_pc
+        elif self.pc == self.f("wrap_top"):
+            self.pc = self.f("wrap_bottom")
+        else:
+            self.pc = (self.pc + 1) & 31
+
+    # ---------- instructions ----------
+    def execute(self, op, args):
+        """Returns (stalled, next_pc or None)."""
+        chip = self.chip
+
+        if op == 0:                                            # JMP
+            cond, addr = args >> 5, args & 31
+            take = [True, self.x == 0, self.x != 0, self.y == 0, self.y != 0,
+                    self.x != self.y, chip.pin_in(self.f("jmp_pin")) == 1,
+                    self.osr_cnt < self.pull_thresh][cond]
+            if cond == 2:
+                self.x = (self.x - 1) & MASK16
+            if cond == 4:
+                self.y = (self.y - 1) & MASK16
+            return False, addr if take else None
+
+        if op == 1:                                            # WAIT
+            pol, src, idx = args >> 7, (args >> 5) & 3, args & 31
+            if src == 0:
+                val = chip.pin_in((self.f("in_base") + idx) % NPINS)
+            elif src == 1:
+                val = chip.pin_in(idx % NPINS)
+            elif src == 2:
+                val = (chip.flags_q >> (idx & 7)) & 1
+            else:
+                return False, None
+            if val != pol:
+                return True, None
+            if src == 2 and pol == 1:
+                chip.flag_write(idx & 7, 0)
+            return False, None
+
+        if op == 2:                                            # IN
+            src, n = args >> 5, (args & 31) or 16
+            will_push = self.f("autopush") and min(16, self.isr_cnt + n) >= self.push_thresh
+            if will_push and len(self.rxf) >= FIFO_DEPTH:
+                return True, None
+            v = [self.read_pins(self.f("in_base"), n), self.x, self.y, 0,
+                 self.isr, self.osr, self.crc, 0][src]
+            self.shift_in(v, n)
+            if will_push:
+                self.rxf.append(self.isr)
+                self.isr, self.isr_cnt = 0, 0
+            return False, None
+
+        if op == 3:                                            # OUT
+            dst, n = args >> 5, (args & 31) or 16
+            if self.f("autopull") and self.osr_cnt >= self.pull_thresh:
+                if not self.txf:
+                    return True, None
+                self.osr, self.osr_cnt = self.txf.popleft(), 0
+            data = self.shift_out(n)
+            if dst == 0:
+                chip.drive(self.idx, self.f("out_base"), self.f("out_count"), data)
+            elif dst == 1:
+                self.x = data
+            elif dst == 2:
+                self.y = data
+            elif dst == 4:
+                chip.drive(self.idx, self.f("out_base"), self.f("out_count"), data, dirs=True)
+            elif dst == 5:
+                return False, data & 31
+            elif dst == 6:
+                self.isr, self.isr_cnt = data, n
+            return False, None
+
+        if op == 4:                                            # PUSH / PULL
+            pull, iff, blk = args >> 7, (args >> 6) & 1, (args >> 5) & 1
+            if pull:
+                if iff and self.osr_cnt < self.pull_thresh:
+                    return False, None
+                if self.txf:
+                    self.osr = self.txf.popleft()
+                elif blk:
+                    return True, None
+                else:
+                    self.osr = self.x
+                self.osr_cnt = 0
+            else:
+                if iff and self.isr_cnt < self.push_thresh:
+                    return False, None
+                if len(self.rxf) < FIFO_DEPTH:
+                    self.rxf.append(self.isr)
+                elif blk:
+                    return True, None
+                self.isr, self.isr_cnt = 0, 0
+            return False, None
+
+        if op == 5:                                            # MOV
+            dst, mop, src = args >> 5, (args >> 3) & 3, args & 7
+            v = [self.read_pins(self.f("in_base"), 16), self.x, self.y, 0,
+                 0 if self.txf else MASK16, self.isr, self.osr, self.crc][src]
+            if mop == 1:
+                v = ~v & MASK16
+            elif mop == 2:
+                v = bitrev16(v)
+            if dst == 0:
+                chip.drive(self.idx, self.f("out_base"), self.f("out_count"), v)
+            elif dst == 1:
+                self.x = v
+            elif dst == 2:
+                self.y = v
+            elif dst == 3:
+                chip.drive(self.idx, self.f("out_base"), self.f("out_count"), v, dirs=True)
+            elif dst == 4:
+                self.crc = v & self.crc_mask
+            elif dst == 5:
+                return False, v & 31
+            elif dst == 6:
+                self.isr, self.isr_cnt = v, 0
+            elif dst == 7:
+                self.osr, self.osr_cnt = v, 0
+            return False, None
+
+        if op == 6:                                            # SET
+            dst, d = args >> 5, args & 31
+            if dst == 0:
+                chip.drive(self.idx, self.f("set_base"), self.f("set_count"), d)
+            elif dst == 1:
+                self.x = d
+            elif dst == 2:
+                self.y = d
+            elif dst == 4:
+                chip.drive(self.idx, self.f("set_base"), self.f("set_count"), d, dirs=True)
+            return False, None
+
+        # op == 7: SYS
+        sub, idx = args >> 5, args & 7
+        if sub == 0:
+            chip.flag_write(idx, 1)
+        elif sub == 1:
+            chip.flag_write(idx, 0)
+        elif sub == 2:
+            self.crc = self.f("crc_init") & self.crc_mask
+        elif sub == 3:
+            self.crc_on = True
+        elif sub == 4:
+            self.crc_on = False
+        elif sub == 5:
+            self.irq = True
+        return False, None
+
+
+class Chip:
+    """Top level: N engines, pin mux, synchronizers, flags, host command interface."""
+
+    def __init__(self, n_engines=4):
+        self.n = n_engines
+        self.eng = [Engine(i, self) for i in range(n_engines)]
+        self.flags_q = self.flags_d = 0
+        self.sync1 = [0] * NPINS
+        self.sync2 = [0] * NPINS
+        self.out_val = [[0] * NPINS for _ in range(n_engines)]
+        self.out_own = [[False] * NPINS for _ in range(n_engines)]
+        self.oe_val = [[0] * NPINS for _ in range(n_engines)]
+        self.oe_own = [[False] * NPINS for _ in range(n_engines)]
+        self.cycle = 0
+        self.last_read = 0
+
+    # ---------- pins ----------
+    def pin_in(self, i):
+        return self.sync2[i % NPINS]
+
+    def drive(self, e, base, count, value, dirs=False):
+        for k in range(count):
+            p = (base + k) % NPINS
+            if dirs:
+                self.oe_val[e][p], self.oe_own[e][p] = (value >> k) & 1, True
+            else:
+                self.out_val[e][p], self.out_own[e][p] = (value >> k) & 1, True
+
+    def resolved(self):
+        val, oe = [0] * NPINS, [0] * NPINS
+        for p in range(NPINS):
+            for e in reversed(range(self.n)):
+                if self.out_own[e][p]:
+                    val[p] = self.out_val[e][p]
+                    break
+            for e in reversed(range(self.n)):
+                if self.oe_own[e][p]:
+                    oe[p] = self.oe_val[e][p]
+                    break
+        return val, oe
+
+    def outputs(self):
+        """Returns (uo_out, uio_out, uio_oe) as seen on the chip pins."""
+        val, oe = self.resolved()
+        uo = sum(val[5 + k] << k for k in range(7))          # uo[7] = host MISO (0 here)
+        uio_out = sum(val[12 + k] << k for k in range(8))
+        uio_oe = sum(oe[12 + k] << k for k in range(8))
+        return uo, uio_out, uio_oe
+
+    def flag_write(self, idx, v):
+        if v:
+            self.flags_d |= 1 << idx
+        else:
+            self.flags_d &= ~(1 << idx)
+
+    # ---------- clock ----------
+    def step(self, ui_in=0, uio_in=0):
+        val, _ = self.resolved()
+        raw = [0] * NPINS
+        for k in range(5):
+            raw[k] = (ui_in >> (3 + k)) & 1
+        for k in range(7):
+            raw[5 + k] = val[5 + k]
+        for k in range(8):
+            raw[12 + k] = (uio_in >> k) & 1
+        self.flags_d = self.flags_q
+        for e in self.eng:
+            e.clock()
+        self.flags_q = self.flags_d
+        self.sync2, self.sync1 = self.sync1, raw
+        self.cycle += 1
+        return self.outputs()
+
+    # ---------- host interface (transaction level) ----------
+    def host(self, cmd, eng=0, addr=0, data=0):
+        """Transaction-level model of one 32-bit SPI frame. Returns read data directly."""
+        e = self.eng[eng] if eng < self.n else None
+        if cmd == WR_IMEM:
+            e.imem[addr & 31] = data & MASK16
+        elif cmd == WR_CFG:
+            if addr < N_CFG_REGS:
+                e.regs[addr] = data & MASK16
+        elif cmd == WR_TXF:
+            if len(e.txf) < FIFO_DEPTH:
+                e.txf.append(data & MASK16)
+        elif cmd == RD_RXF:
+            return e.rxf.popleft() if e.rxf else 0
+        elif cmd == RD_STATUS:
+            # [3:0] TX FIFO full, [7:4] RX FIFO not empty, [11:8] IRQ, per engine
+            s = 0
+            for i, en in enumerate(self.eng):
+                s |= (len(en.txf) >= FIFO_DEPTH) << i
+                s |= bool(en.rxf) << (4 + i)
+                s |= en.irq << (8 + i)
+            return s
+        elif cmd == CTRL:
+            for i, en in enumerate(self.eng):
+                if (data >> (4 + i)) & 1:
+                    en.restart()
+                en.enabled = bool((data >> i) & 1)
+        elif cmd == EXEC:
+            e.tick(forced=data & MASK16)
+        elif cmd == STEP:
+            e.delay = 0
+            e.tick()
+        elif cmd == RD_DBG:
+            return [e.pc, e.x, e.y, e.osr, e.isr, e.crc, self.flags_q, 0][addr & 7]
+        return 0
+
+    # ---------- convenience (built on host commands only) ----------
+    def configure(self, eng, **fields):
+        regs = list(self.eng[eng].regs)
+        for name, v in fields.items():
+            r, lsb, w = CFG_FIELDS[name]
+            regs[r] = (regs[r] & ~(((1 << w) - 1) << lsb)) | ((v & ((1 << w) - 1)) << lsb)
+        for r, v in enumerate(regs):
+            if v != self.eng[eng].regs[r]:
+                self.host(WR_CFG, eng, r, v)
+
+    def load(self, eng, prog, **fields):
+        for i, w in enumerate(prog.words):
+            self.host(WR_IMEM, eng, i, w)
+        self.configure(eng, wrap_bottom=prog.wrap_bottom, wrap_top=prog.wrap_top,
+                       side_count=prog.side_count, side_opt=prog.side_opt,
+                       side_pindir=prog.side_pindir, **fields)
+
+    def enable(self, mask, restart=0):
+        self.host(CTRL, data=(restart << 4) | mask)
