@@ -17,6 +17,9 @@ from protocols import (shift_segments, shift_read_bits, swd_line_reset, swd_read
                        spi_controller_wave, nec_words, IRReceiver, nec_decode,
                        manchester_frame, manchester_find, manchester_decode_wave,
                        uart_wave_parity, uart_decode_parity)
+from protocols import (crc8_smbus, i2c_pec_word, i2c_controller_gen, I2CTargetHost,  # noqa: E402
+                       usb_crc16, usb_packet, usb_ls_decode, can_tx_words, can_decode,
+                       CANNode)
 
 
 def run_chip(chip, cycles, device, tx, rx_engines=(0, 1)):
@@ -514,6 +517,155 @@ def test_uart_rs485_direction():
     lows = [i for i in range(first, len(tx)) if tx[i] == 0]
     assert all(de[i] for i in lows), "DE must be high whenever the line is driven low"
     assert de[-1] == 0 and de[1990] == 0, "DE must drop when idle"
+
+
+PEC_CFG = dict(I2C_CFG, crc_poly=0x07, crc_width=8, crc_snoop_in=1)
+
+
+def test_smbus_pec():
+    chip = Chip()
+    chip.load(0, prog("i2c_controller_pec.asm"), **PEC_CFG)
+    chip.enable(0b0001, restart=0b0001)
+    tgt = I2CTarget(addr=0x50, pec=True)
+    A = 0x50 << 1
+    # SMBus Write Byte with PEC: the engine's CRC unit computes the PEC
+    rx = i2c_run(chip, tgt, [i2c_pec_word(A, start=True, pec_reset=True),
+                             i2c_pec_word(0x10), i2c_pec_word(0xAB)])
+    pec = chip.host(RD_DBG, 0, 5)
+    assert pec == crc8_smbus([A, 0x10, 0xAB]), hex(pec)
+    rx += i2c_run(chip, tgt, [i2c_pec_word(pec, stop=True)])
+    assert [w & 1 for w in rx] == [0, 0, 0, 0]
+    assert tgt.mem[0x10] == 0xAB and ("byte", pec) in tgt.log
+    # SMBus Read Byte with PEC: CRC over all bytes incl. the received PEC must be 0
+    rx = i2c_run(chip, tgt, [i2c_pec_word(A, start=True, pec_reset=True), i2c_pec_word(0x10),
+                             i2c_pec_word(A | 1, start=True), i2c_pec_word(0xFF, ack_bit=0),
+                             i2c_pec_word(0xFF, ack_bit=1, stop=True)])
+    assert (rx[3] >> 1) & 0xFF == 0xAB
+    assert (rx[4] >> 1) & 0xFF == crc8_smbus([A, 0x10, A | 1, 0xAB])
+    assert chip.host(RD_DBG, 0, 5) == 0
+
+
+def i2c_target_run(chip, host, ops, cycles, half=20):
+    results = []
+    gen = i2c_controller_gen(ops, half, results)
+    pulls = next(gen)
+    for _ in range(cycles):
+        _, uio_out, uio_oe = chip.outputs()
+        t_sda = bool(uio_oe & 1) and not (uio_out & 1)
+        t_scl = bool(uio_oe & 2) and not (uio_out & 2)
+        sda = 0 if (pulls[0] or t_sda) else 1
+        scl = 0 if (pulls[1] or t_scl) else 1
+        pulls = gen.send((sda, scl))
+        chip.step(uio_in=sda | (scl << 1))
+        while chip.eng[0].rxf and len(chip.eng[0].txf) < 4:
+            r = host.on_rx(chip.host(RD_RXF, 0))
+            if r is not None:
+                chip.host(WR_TXF, 0, 0, r)
+    return results
+
+
+I2CT_CFG = dict(in_base=12, out_base=12, out_count=1, jmp_pin=13, side_base=13, out_shr=1)
+
+
+def test_i2c_target():
+    chip = Chip()
+    chip.load(0, prog("i2c_target.asm"), **I2CT_CFG)
+    chip.enable(0b0001, restart=0b0001)
+    host = I2CTargetHost(addr=0x42)
+    A = 0x42 << 1
+    ops = [("start",), ("write", A), ("write", 0x05), ("write", 0x11), ("write", 0x22), ("stop",),
+           ("start",), ("write", A), ("write", 0x05), ("start",), ("write", A | 1),
+           ("read", 0), ("read", 1), ("stop",),
+           ("start",), ("write", 0x20 << 1), ("stop",)]
+    res = i2c_target_run(chip, host, ops, 30000)
+    assert res == [0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 1], res
+    assert host.mem[5:7] == bytes([0x11, 0x22])
+    assert host.events.count("Sr") == 1 and host.events.count("P") >= 3
+
+
+USB_CFG = dict(clkdiv_int=2, clkdiv_frac=128, out_base=5, out_count=2, set_base=5, set_count=2,
+               in_base=5, out_shr=1, autopull=1, pull_thresh=8)
+
+
+def test_usb_ls_tx():
+    chip = Chip()
+    chip.load(0, prog("usb_ls_tx.asm"), **USB_CFG)
+    chip.enable(0b0001, restart=0b0001)
+    data = [0x01, 0xFF, 0xFF, 0x00, 0x7E, 0x3F]           # long runs of 1s force stuffing
+    pkts = [usb_packet(0x3, data), usb_packet(0x2)]       # DATA0, ACK handshake
+    pending, levels = list(pkts[0]), []
+    for cyc in range(4000):
+        if cyc == 2600:
+            pending = list(pkts[1])
+        if pending and len(chip.eng[0].txf) < 4:
+            chip.host(WR_TXF, 0, 0, pending.pop(0))
+        uo, _, _ = chip.step()
+        levels.append((uo & 1, (uo >> 1) & 1))
+    got = usb_ls_decode(levels[10:], cpb=20)
+    assert [p for p, _ in got] == [pkts[0][1:], pkts[1][1:]], got
+    assert all(1.5 <= eop <= 2.5 for _, eop in got), got
+    body = got[0][0][1:]
+    assert usb_crc16(body[:-2]) == body[-2] | (body[-1] << 8)
+    assert levels[-1] == (0, 1)                            # back to J
+
+
+CAN_TX_CFG = dict(clkdiv_int=6, out_base=5, out_count=1, set_base=5, set_count=1, jmp_pin=0,
+                  out_shr=1, autopull=1, pull_thresh=16)
+CAN_RX_CFG = dict(clkdiv_int=6, in_base=0, jmp_pin=0, in_shr=1, autopush=1, push_thresh=16)
+
+
+def can_run(chip, node, words, cycles, loop_delay=3):
+    from collections import deque
+    pending, rx, delay = list(words), {0: [], 1: []}, deque([1] * loop_delay)
+    for _ in range(cycles):
+        uo, _, _ = chip.outputs()
+        bus = (uo & 1) & node.drive
+        node.step(bus)
+        delay.append(bus)
+        rxd = delay.popleft()
+        if pending and len(chip.eng[0].txf) < 4:
+            chip.host(WR_TXF, 0, 0, pending.pop(0))
+        chip.step(ui_in=rxd << 3)
+        for e in (0, 1):
+            while chip.eng[e].rxf:
+                rx[e].append(chip.host(RD_RXF, e))
+    raw = [(w >> k) & 1 for w in rx[1] for k in range(16)]
+    return rx[0], can_decode(raw)
+
+
+def can_chip():
+    chip = Chip()
+    chip.load(0, prog("can_tx.asm"), **CAN_TX_CFG)
+    chip.load(1, prog("can_rx.asm"), **CAN_RX_CFG)
+    chip.enable(0b0011, restart=0b0011)
+    return chip
+
+
+def test_can_tx_ack_and_monitor():
+    chip, node = can_chip(), CANNode(60, ack=True, bus_at_start=0)
+    words, _ = can_tx_words(0x123, [0xDE, 0xAD, 0xBE, 0xEF])
+    res, frames = can_run(chip, node, words, 9000)
+    assert res == [0xFFFF], res                            # sent and ACKed
+    assert node.received == [(0x123, [0xDE, 0xAD, 0xBE, 0xEF], True)]
+    assert frames == [(0x123, [0xDE, 0xAD, 0xBE, 0xEF], True, 0)], frames
+
+
+def test_can_no_ack():
+    chip, node = can_chip(), CANNode(60, ack=False, bus_at_start=0)
+    res, _ = can_run(chip, node, can_tx_words(0x7FF, [])[0], 6000)
+    assert res == [0xFFFE], res
+
+
+def test_can_arbitration_lost():
+    chip = can_chip()
+    node = CANNode(60, ack=True, send=(0x100, [0x55]), bus_at_start=0)
+    words, ours = can_tx_words(0x123, [0x01])
+    import protocols
+    theirs = protocols.can_stuff(protocols.can_frame_bits(0x100, [0x55])) + [1]
+    first = next(i for i in range(len(ours)) if ours[i] == 1 and theirs[i] == 0)
+    res, frames = can_run(chip, node, words, 9000)
+    assert res == [len(ours) - 1 - first], (res, len(ours) - 1 - first)
+    assert frames and frames[0][:3] == (0x100, [0x55], True), frames
 
 
 if __name__ == "__main__":

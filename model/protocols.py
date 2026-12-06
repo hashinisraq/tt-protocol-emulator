@@ -39,8 +39,9 @@ class I2CTarget:
     First written byte after the address sets the register pointer.
     stretch: clocks to hold SCL low after each ACK the target drives."""
 
-    def __init__(self, addr=0x50, stretch=0):
-        self.addr, self.stretch = addr, stretch
+    def __init__(self, addr=0x50, stretch=0, pec=False):
+        self.addr, self.stretch, self.pec = addr, stretch, pec
+        self.tbytes = []                         # bytes of the current transaction (SMBus PEC)
         self.mem = bytearray(256)
         self.ptr = 0
         self.sda_low = False
@@ -69,6 +70,7 @@ class I2CTarget:
             else:                                # STOP
                 self.log.append(("stop", None))
                 self.state, self.sda_low = "idle", False
+                self.tbytes = []
         elif rise:
             if self.state in ("addr", "wdata"):
                 if self.bitcnt < 8:
@@ -94,9 +96,12 @@ class I2CTarget:
                 self.sda_low = False
                 b = self.byte
                 self.log.append(("byte", b))
+                self.tbytes.append(b)
                 if self.state == "addr":
                     if b & 1:
                         self.state, self.tx = "rdata", self.mem[self.ptr]
+                        self.tbytes.append(self.tx)
+                        self.nread = 1
                         self.bitcnt = 0
                         self.sda_low = not (self.tx >> 7) & 1
                         return
@@ -117,7 +122,13 @@ class I2CTarget:
                     self.state, self.sda_low = "ignore", False
                 else:
                     self.ptr = (self.ptr + 1) & 0xFF
-                    self.tx, self.bitcnt = self.mem[self.ptr], 0
+                    if self.pec and self.nread == 1:       # SMBus Read Byte: then the PEC
+                        self.tx = crc8_smbus(self.tbytes)
+                    else:
+                        self.tx = self.mem[self.ptr]
+                    self.tbytes.append(self.tx)
+                    self.nread += 1
+                    self.bitcnt = 0
                     self.sda_low = not (self.tx >> 7) & 1
 
 
@@ -702,3 +713,356 @@ def uart_decode_parity(samples, period):
         out.append((sum(bits[k] << k for k in range(8)), bits[8]))
         i = mid + period * 10
     return out
+
+
+
+# ------------------------------------------------------------------ SMBus PEC
+def crc8_smbus(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+    return crc
+
+
+def i2c_pec_word(byte, start=False, stop=False, pec_reset=False, ack_bit=1):
+    """TX word for programs/i2c_controller_pec.asm."""
+    return ((int(start) << 15) | (int(stop) << 14) | (int(pec_reset) << 13)
+            | ((byte & 0xFF) << 5) | ((ack_bit & 1) << 4))
+
+
+# ------------------------------------------------------------------ I2C controller model
+def i2c_controller_gen(ops, half, results):
+    """External I2C controller as a generator. Send it (sda, scl) bus levels; it yields
+    (sda_pull, scl_pull). ops: ("start",), ("write", byte), ("read", ack_bit), ("stop",).
+    Waits while a target stretches SCL. results gets ACK bits (writes) and bytes (reads)."""
+    sda_pull = scl_pull = False
+    line = yield (False, False)
+
+    def hold(n):
+        nonlocal line
+        for _ in range(n):
+            line = yield (sda_pull, scl_pull)
+
+    def clock_high():
+        nonlocal line, scl_pull
+        scl_pull = False
+        line = yield (sda_pull, scl_pull)
+        while line[1] == 0:                         # clock stretching
+            line = yield (sda_pull, scl_pull)
+        yield from hold(half)
+
+    def bit_out(b):
+        nonlocal sda_pull, scl_pull
+        sda_pull = not b
+        yield from hold(half)
+        yield from clock_high()
+        scl_pull = True
+
+    yield from hold(half * 4)
+    for op in ops:
+        if op[0] == "start":
+            sda_pull = False
+            yield from hold(half)
+            yield from clock_high()
+            sda_pull = True
+            yield from hold(half)
+            scl_pull = True
+            yield from hold(half)
+        elif op[0] == "stop":
+            sda_pull = True
+            yield from hold(half)
+            yield from clock_high()
+            sda_pull = False
+            yield from hold(half * 2)
+        elif op[0] == "write":
+            for b in bits_msb(op[1], 8):
+                yield from bit_out(b)
+            sda_pull = False
+            yield from hold(half)
+            scl_pull = False
+            line = yield (sda_pull, scl_pull)
+            while line[1] == 0:
+                line = yield (sda_pull, scl_pull)
+            results.append(line[0])                 # ACK bit
+            yield from hold(half)
+            scl_pull = True
+        elif op[0] == "read":
+            v = 0
+            for _ in range(8):
+                sda_pull = False
+                yield from hold(half)
+                scl_pull = False
+                line = yield (sda_pull, scl_pull)
+                while line[1] == 0:
+                    line = yield (sda_pull, scl_pull)
+                v = (v << 1) | line[0]
+                yield from hold(half)
+                scl_pull = True
+            results.append(v)
+            yield from bit_out(op[1])
+    while True:
+        yield (False, False)
+
+
+class I2CTargetHost:
+    """Host software for programs/i2c_target.asm: address match plus a 256-byte register map
+    (first written byte = register pointer, auto-increment)."""
+
+    def __init__(self, addr):
+        self.addr, self.mem, self.ptr = addr, bytearray(256), 0
+        self.expect_addr, self.mode = True, None
+        self.events = []
+
+    @staticmethod
+    def reply(ack, tx_byte=None):
+        w = 1 if ack else 0
+        if tx_byte is not None:
+            for k in range(8):
+                w |= (1 - ((tx_byte >> (7 - k)) & 1)) << (k + 1)
+        return w
+
+    def on_rx(self, word):
+        """Returns the reply word for a byte, or None for START/STOP markers."""
+        if word in (0xFFFE, 0xFFFF):
+            self.events.append("Sr" if word == 0xFFFE else "P")
+            self.expect_addr = True
+            return None
+        b = word & 0xFF
+        if self.expect_addr:
+            self.expect_addr = False
+            if b >> 1 != self.addr:
+                self.mode = None
+                return self.reply(False)
+            if b & 1:
+                self.mode = "tx"
+                return self.reply(True, self.mem[self.ptr])
+            self.mode = "ptr"
+            return self.reply(True)
+        if self.mode == "ptr":
+            self.ptr, self.mode = b, "wr"
+            return self.reply(True)
+        if self.mode == "wr":
+            self.mem[self.ptr] = b
+            self.ptr = (self.ptr + 1) & 0xFF
+            return self.reply(True)
+        if self.mode == "tx":                        # echo of the byte just sent
+            self.ptr = (self.ptr + 1) & 0xFF
+            return self.reply(False, self.mem[self.ptr])
+        return self.reply(False)
+
+
+# ------------------------------------------------------------------ USB low speed
+def usb_crc16(data):
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc ^ 0xFFFF
+
+
+def usb_packet(pid, data=None):
+    """Bytes for usb_ls_tx.asm: SYNC, PID (+ check nibble), data + CRC16 for data packets."""
+    pkt = [0x80, (pid & 0xF) | ((~pid & 0xF) << 4)]
+    if data is not None:
+        crc = usb_crc16(data)
+        pkt += list(data) + [crc & 0xFF, crc >> 8]
+    return pkt
+
+
+def usb_ls_decode(levels, cpb):
+    """Independent USB low-speed receiver. levels: per clock (D+, D-). cpb: clocks per bit.
+    Returns [(bytes after SYNC, eop_bits)] - NRZI decode, destuffing, SE0 detection."""
+    J, SE0 = (0, 1), (0, 0)
+    packets, i, n = [], 0, len(levels)
+    while True:
+        while i < n and levels[i] == J:
+            i += 1
+        if i >= n:
+            return packets
+        t0, prev, bits, ones, k = i, J, [], 0, 0
+        while True:
+            c = int(t0 + k * cpb + cpb / 2)
+            if c >= n:
+                return packets
+            st = levels[c]
+            if st == SE0:
+                e = c
+                while e < n and levels[e] == SE0:
+                    e += 1
+                eop = (e - c + cpb / 2) / cpb
+                break
+            b = 1 if st == prev else 0
+            prev = st
+            k += 1
+            if ones == 6:
+                assert b == 0, "missing stuff bit"
+                ones = 0
+                continue
+            ones = ones + 1 if b else 0
+            bits.append(b)
+        data = [sum(bits[8 * j + q] << q for q in range(8)) for j in range(len(bits) // 8)]
+        assert data and data[0] == 0x80, f"bad SYNC {data[:1]}"
+        packets.append((data[1:], round(eop, 1)))
+        i = e
+
+
+# ------------------------------------------------------------------ CAN
+def can_crc15(bits):
+    crc = 0
+    for b in bits:
+        nxt = b ^ ((crc >> 14) & 1)
+        crc = (crc << 1) & 0x7FFF
+        if nxt:
+            crc ^= 0x4599
+    return crc
+
+
+def can_frame_bits(ident, data, rtr=0):
+    """Unstuffed SOF .. CRC sequence of a standard (11-bit) data frame."""
+    bits = [0] + bits_msb(ident, 11) + [rtr, 0, 0] + bits_msb(len(data), 4)
+    for b in data:
+        bits += bits_msb(b, 8)
+    return bits + bits_msb(can_crc15(bits), 15)
+
+
+def can_stuff(bits):
+    out, run, last = [], 0, None
+    for b in bits:
+        out.append(b)
+        run = run + 1 if b == last else 1
+        last = b
+        if run == 5:
+            out.append(1 - b)
+            last, run = 1 - b, 1
+    return out
+
+
+def can_tx_words(ident, data):
+    """TX words for programs/can_tx.asm: header + stuffed frame + CRC delimiter."""
+    bits = can_stuff(can_frame_bits(ident, data)) + [1]
+    words = [len(bits) - 1]
+    for i in range(0, len(bits), 16):
+        words.append(sum(b << k for k, b in enumerate(bits[i:i + 16])))
+    return words, bits
+
+
+def can_decode(raw):
+    """Decode frames from a raw sampled bit stream (can_rx.asm output).
+    Returns [(ident, data, crc_ok, ack_bit)]. The stream starts on the first SOF."""
+    raw = [1] * 11 + list(raw)
+    frames, i = [], 11
+    while True:
+        while i < len(raw) and not (raw[i] == 0 and all(raw[i - 11:i])):   # SOF after bus idle
+            i += 1
+        if i >= len(raw):
+            return frames
+        unst, run, last, j = [], 0, None, i
+        need = 19
+        while len(unst) < need and j < len(raw):
+            b = raw[j]
+            j += 1
+            if run == 5:
+                run, last = 1, b
+                continue
+            run = run + 1 if b == last else 1
+            last = b
+            unst.append(b)
+            if len(unst) == 19:
+                dlc = sum(unst[15 + k] << (3 - k) for k in range(4))
+                need = 19 + 8 * min(dlc, 8) + 15
+        if j + 2 > len(raw):
+            return frames
+        ident = sum(unst[1 + k] << (10 - k) for k in range(11))
+        dlc = sum(unst[15 + k] << (3 - k) for k in range(4))
+        data = [sum(unst[19 + 8 * d + k] << (7 - k) for k in range(8)) for d in range(min(dlc, 8))]
+        crc = sum(unst[need - 15 + k] << (14 - k) for k in range(15))
+        frames.append((ident, data, crc == can_crc15(unst[:need - 15]), raw[j + 1]))
+        i = j + 12
+
+
+class CANNode:
+    """CAN node model: hard sync on SOF, re-sync on recessive-to-dominant edges, sample point
+    70 %, destuffing, CRC check, ACK in the ACK slot. It can also send one frame, joining
+    the bus at the next SOF (arbitration)."""
+
+    def __init__(self, clocks_per_bit, ack=True, send=None, bus_at_start=1):
+        self.T, self.ack = clocks_per_bit, ack
+        self.sp = int(0.7 * clocks_per_bit)
+        self.tx_bits = (can_stuff(can_frame_bits(*send)) + [1]) if send else None
+        self.state, self.prev = "idle", bus_at_start
+        self.drive = 1
+        self.received, self.lost, self.sent_ok = [], False, None
+
+    def step(self, bus):
+        fall = self.prev == 1 and bus == 0
+        self.prev = bus
+        if self.state == "idle":
+            if fall:
+                self._start()
+            return self.drive
+        self.phase += 1
+        if fall and 2 < self.phase < self.T:       # re-sync to the edge
+            if self.phase > self.T // 2:           # early edge: next bit starts now
+                self.phase = self.T
+            else:                                  # late edge: restart this bit
+                self.phase = 0
+        if self.phase >= self.T:
+            self.phase = 0
+            self.bit += 1
+            self._bit_start()
+        if self.phase == self.sp:
+            self._sample(bus)
+        return self.drive
+
+    def _start(self):
+        self.state, self.phase, self.bit = "frame", 0, 0
+        self.unst, self.run, self.last, self.need = [], 0, None, 19
+        self.sending = self.tx_bits is not None and not self.lost
+        self.after = None
+        self._bit_start()
+
+    def _bit_start(self):
+        self.drive = 1
+        if self.sending and self.bit < len(self.tx_bits):
+            self.drive = self.tx_bits[self.bit]
+        if self.after == "ack_slot" and self.do_ack:
+            self.drive = 0
+
+    def _sample(self, b):
+        if self.sending and self.bit < len(self.tx_bits) and self.tx_bits[self.bit] == 1 and b == 0:
+            self.sending, self.lost = False, True   # lost arbitration
+        if self.after is None:
+            if self.run == 5:
+                self.run, self.last = 1, b
+                return
+            self.run = self.run + 1 if b == self.last else 1
+            self.last = b
+            self.unst.append(b)
+            if len(self.unst) == 19:
+                dlc = sum(self.unst[15 + k] << (3 - k) for k in range(4))
+                self.need = 19 + 8 * min(dlc, 8) + 15
+            if len(self.unst) == self.need:
+                self.after = "crc_delim"
+        elif self.after == "crc_delim":
+            u = self.unst
+            self.crc_ok = sum(u[-15 + k] << (14 - k) for k in range(15)) == can_crc15(u[:-15])
+            self.do_ack = self.ack and self.crc_ok and not self.sending
+            self.after = "ack_slot"
+        elif self.after == "ack_slot":
+            u = self.unst
+            ident = sum(u[1 + k] << (10 - k) for k in range(11))
+            dlc = sum(u[15 + k] << (3 - k) for k in range(4))
+            data = [sum(u[19 + 8 * d + k] << (7 - k) for k in range(8)) for d in range(min(dlc, 8))]
+            if self.sending:
+                self.sent_ok = (b == 0)
+                self.tx_bits, self.sending = None, False
+            else:
+                self.received.append((ident, data, self.crc_ok))
+            self.after, self.left = "eof", 9
+        elif self.after == "eof":
+            self.left -= 1
+            if self.left == 0:
+                self.state, self.drive = "idle", 1
