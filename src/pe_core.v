@@ -31,6 +31,7 @@ module pe_core #(
     input  wire [7:0]    h_addr,
     input  wire [15:0]   h_data,
     output reg  [15:0]   h_rdata,
+    output wire [15:0]   h_status,    // same layout as RD_STATUS
     // lockstep observation
     output wire [128*N-1:0] dbg_flat,
     output wire [7:0]    flags
@@ -131,6 +132,16 @@ module pe_core #(
     end
   end
 
+  // ---------------- status (RD_STATUS layout) ----------------
+  reg [15:0] status_w;
+  always @* begin
+    status_w = 16'h0;
+    status_w[N-1:0]   = e_txf_full;
+    status_w[4+N-1:4] = e_rxf_nempty;
+    status_w[8+N-1:8] = e_irq;
+  end
+  assign h_status = status_w;
+
   // ---------------- host read data (pre-edge) ----------------
   reg [127:0] dsel;
   integer s;
@@ -142,11 +153,7 @@ module pe_core #(
     if (h_valid) begin
       case (h_cmd)
         RD_RXF: if (sel_valid) h_rdata = e_rxf_rdata[16*h_eng[1:0] +: 16];
-        RD_STATUS: begin
-          h_rdata[N-1:0]   = e_txf_full;
-          h_rdata[4+N-1:4] = e_rxf_nempty;
-          h_rdata[8+N-1:8] = e_irq;
-        end
+        RD_STATUS: h_rdata = status_w;
         RD_DBG: if (sel_valid) begin
           case (h_addr[2:0])
             3'd0: h_rdata = {11'h0, dsel[4:0]};     // PC

@@ -1,40 +1,178 @@
-# SPDX-FileCopyrightText: © 2024 Tiny Tapeout
+# SPDX-FileCopyrightText: © 2026 Hashin Israq
 # SPDX-License-Identifier: Apache-2.0
+"""Full-chip tests through the real host SPI interface.
+
+These run on RTL (make) and on the gate-level netlist in the Tiny Tapeout
+gds workflow (make GATES=yes), so they are kept short.
+"""
+import os
+import sys
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, FallingEdge, RisingEdge
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "model"))
+from asm import assemble          # noqa: E402
+from sim import CFG_FIELDS, N_CFG_REGS  # noqa: E402
+
+NOP, WR_IMEM, WR_CFG, WR_TXF, RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG = range(10)
+PROG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "programs")
+
+
+def prog(name):
+    with open(os.path.join(PROG_DIR, name)) as fh:
+        return assemble(fh.read())
+
+
+def cfg_regs(p, **fields):
+    regs = [0] * N_CFG_REGS
+    allf = dict(clkdiv_int=1, wrap_bottom=p.wrap_bottom, wrap_top=p.wrap_top,
+                side_count=p.side_count, side_opt=p.side_opt, side_pindir=p.side_pindir)
+    allf.update(fields)
+    for name, v in allf.items():
+        r, lsb, w = CFG_FIELDS[name]
+        regs[r] |= (v & ((1 << w) - 1)) << lsb
+    return regs
+
+
+class Host:
+    """Bit-banged SPI host (mode 0), like the RP2350 on the demo board."""
+
+    def __init__(self, dut, half=6):
+        self.dut, self.half = dut, half
+        self.sck = self.mosi = 0
+        self.cs_n = 1
+        self.pins_lo = 0          # engine pins 0..4 -> ui[7:3]
+        self.loopback = None      # (uo bit, engine pin) copied every cycle
+
+    def _apply(self):
+        self.dut.ui_in.value = (self.pins_lo << 3) | (self.mosi << 2) | (self.cs_n << 1) | self.sck
+
+    async def start(self):
+        d = self.dut
+        cocotb.start_soon(Clock(d.clk, 16, "ns").start())    # ~62.5 MHz
+        d.ena.value = 1
+        d.uio_in.value = 0
+        self._apply()
+        d.rst_n.value = 0
+        await ClockCycles(d.clk, 10)
+        d.rst_n.value = 1
+        await ClockCycles(d.clk, 5)
+        cocotb.start_soon(self._loopback_task())
+
+    async def _loopback_task(self):
+        while True:
+            await FallingEdge(self.dut.clk)
+            if self.loopback is not None:
+                uo_bit, pin = self.loopback
+                b = (int(self.dut.uo_out.value) >> uo_bit) & 1
+                self.pins_lo = (self.pins_lo & ~(1 << pin)) | (b << pin)
+                self._apply()
+
+    async def frame(self, cmd, eng=0, addr=0, data=0):
+        word = (cmd << 28) | (eng << 24) | (addr << 16) | (data & 0xFFFF)
+        clk = self.dut.clk
+        self.cs_n = 0
+        self._apply()
+        await ClockCycles(clk, 6)
+        rx = 0
+        for i in range(31, -1, -1):
+            self.sck, self.mosi = 0, (word >> i) & 1
+            self._apply()
+            await ClockCycles(clk, self.half)
+            rx = (rx << 1) | ((int(self.dut.uo_out.value) >> 7) & 1)
+            self.sck = 1
+            self._apply()
+            await ClockCycles(clk, self.half)
+        self.sck = 0
+        self._apply()
+        await ClockCycles(clk, 2)
+        self.cs_n = 1
+        self._apply()
+        await ClockCycles(clk, 6)
+        return rx
+
+    async def read(self, cmd, eng=0, addr=0):
+        await self.frame(cmd, eng, addr)
+        return (await self.frame(NOP)) >> 16
+
+    async def load(self, eng, p, **fields):
+        for i, w in enumerate(p.words):
+            await self.frame(WR_IMEM, eng, i, w)
+        for r, v in enumerate(cfg_regs(p, **fields)):
+            await self.frame(WR_CFG, eng, r, v)
+
+
+def uart_decode(samples, period):
+    out, i, n = [], 0, len(samples)
+    while i < n and samples[i] == 0:
+        i += 1
+    while True:
+        while i < n and samples[i] == 1:
+            i += 1
+        if i >= n:
+            break
+        mid = i + period // 2
+        if mid + period * 9 >= n:
+            break
+        assert samples[mid] == 0
+        out.append(sum(samples[mid + period * (k + 1)] << k for k in range(8)))
+        assert samples[mid + period * 9] == 1, "framing error"
+        i = mid + period * 9
+    return out
 
 
 @cocotb.test()
-async def test_project(dut):
-    dut._log.info("Start")
+async def test_host_readback(dut):
+    """EXEC an instruction over SPI, then read the register back over SPI."""
+    h = Host(dut)
+    await h.start()
+    await h.frame(EXEC, 0, 0, assemble("set x, 21").words[0])
+    await h.frame(EXEC, 2, 0, assemble("set y, 7").words[0])
+    assert await h.read(RD_DBG, 0, 1) == 21
+    assert await h.read(RD_DBG, 2, 2) == 7
+    status = (await h.frame(NOP)) & 0xFFFF
+    assert status == 0, f"status={status:#06x}"
 
-    # Set the clock period to 10 us (100 KHz)
-    clock = Clock(dut.clk, 10, unit="us")
-    cocotb.start_soon(clock.start())
 
-    # Reset
-    dut._log.info("Reset")
-    dut.ena.value = 1
-    dut.ui_in.value = 0
-    dut.uio_in.value = 0
-    dut.rst_n.value = 0
-    await ClockCycles(dut.clk, 10)
-    dut.rst_n.value = 1
+@cocotb.test()
+async def test_uart_tx_via_spi(dut):
+    """Load the UART TX program over SPI and decode the TX pin (uo[0])."""
+    h = Host(dut)
+    await h.start()
+    DIV = 4
+    await h.load(0, prog("uart_tx.asm"), clkdiv_int=DIV, out_base=5, out_count=1,
+                 side_base=5, out_shr=1)
+    samples = []
 
-    dut._log.info("Test project behavior")
+    async def monitor():
+        while True:
+            await RisingEdge(dut.clk)
+            samples.append(int(dut.uo_out.value) & 1)
 
-    # Set the input values you want to test
-    dut.ui_in.value = 20
-    dut.uio_in.value = 30
+    mon = cocotb.start_soon(monitor())
+    await h.frame(CTRL, 0, 0, 0x0011)              # restart + enable engine 0
+    for b in (0x5A, 0xC3):
+        await h.frame(WR_TXF, 0, 0, b)
+    await ClockCycles(dut.clk, DIV * 8 * 10 * 3)
+    mon.cancel()
+    assert uart_decode(samples, DIV * 8) == [0x5A, 0xC3]
 
-    # Wait for one clock cycle to see the output values
-    await ClockCycles(dut.clk, 1)
 
-    # The following assersion is just an example of how to check the output values.
-    # Change it to match the actual expected output of your module:
-    assert dut.uo_out.value == 50
-
-    # Keep testing the module by changing the input values, waiting for
-    # one or more clock cycles, and asserting the expected output values.
+@cocotb.test()
+async def test_spi_controller_loopback_via_spi(dut):
+    """Engine 1 runs the SPI controller program; MOSI (uo[2]) is looped to MISO (ui[3])."""
+    h = Host(dut)
+    await h.start()
+    await h.load(1, prog("spi_mode0.asm"), clkdiv_int=2, side_base=6, out_base=7, out_count=1,
+                 in_base=0, autopull=1, autopush=1, pull_thresh=8, push_thresh=8)
+    h.loopback = (2, 0)
+    await h.frame(CTRL, 0, 0, 0x0022)              # restart + enable engine 1
+    for b in (0xA5, 0x3C):
+        await h.frame(WR_TXF, 1, 0, b << 8)
+    await ClockCycles(dut.clk, 200)
+    status = (await h.frame(NOP)) & 0xFFFF
+    assert status & (1 << 5), f"engine 1 RX FIFO should be non-empty, status={status:#06x}"
+    rx = [await h.read(RD_RXF, 1) & 0xFF for _ in range(2)]
+    assert rx == [0xA5, 0x3C], f"rx={[hex(v) for v in rx]}"

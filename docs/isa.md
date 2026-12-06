@@ -212,7 +212,13 @@ OUT_SHR / IN_SHR: 1 = shift right (LSB first), 0 = shift left (MSB first).
 | 0x8 | STEP | advance ENG by one instruction while disabled (debug) |
 | 0x9 | RD_DBG | ADDR 0=PC, 1=X, 2=Y, 3=OSR, 4=ISR, 5=CRC, 6=FLAGS (returned on next frame) |
 
-Read data is shifted out on MISO during the **following** frame.
+| 0x0 | NOP | no operation (use it to collect read data) |
+
+MISO during each frame: `[31:16]` read data of the **previous** frame's transaction,
+`[15:0]` status snapshot taken when CS_N falls (same layout as RD_STATUS).
+
+Timing: SCK ≤ clk/10; CS_N low ≥ 4 clk cycles before the first SCK edge;
+CS_N high ≥ 4 clk cycles between frames. A frame cut short by CS_N is discarded.
 
 ---
 

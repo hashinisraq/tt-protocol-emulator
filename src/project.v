@@ -1,8 +1,14 @@
 /*
- * Copyright (c) 2024 Hashin Israq
+ * Copyright (c) 2026 Hashin Israq
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Programmable protocol emulator: 4 pin engines + host SPI target.
+ * Pinout:
+ *   ui[0]  HOST_SCK    ui[1] HOST_CS_N   ui[2] HOST_MOSI   uo[7] HOST_MISO
+ *   ui[7:3]  engine pins 0..4   (input)
+ *   uo[6:0]  engine pins 5..11  (output)
+ *   uio[7:0] engine pins 12..19 (bidirectional)
  */
-
 `default_nettype none
 
 module tt_um_hashinisraq_protoemu (
@@ -16,12 +22,51 @@ module tt_um_hashinisraq_protoemu (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  // All output pins must be assigned. If not used, assign to 0.
-  assign uo_out  = ui_in + uio_in;  // Example: ou_out is the sum of ui_in and uio_in
-  assign uio_out = 0;
-  assign uio_oe  = 0;
+  wire        h_valid;
+  wire [3:0]  h_cmd, h_eng;
+  wire [7:0]  h_addr;
+  wire [15:0] h_data, h_rdata, h_status;
+  wire        miso;
 
-  // List all unused inputs to prevent warnings
-  wire _unused = &{ena, clk, rst_n, 1'b0};
+  pe_host_spi u_spi (
+    .clk      (clk),
+    .rst_n    (rst_n),
+    .spi_sck  (ui_in[0]),
+    .spi_cs_n (ui_in[1]),
+    .spi_mosi (ui_in[2]),
+    .spi_miso (miso),
+    .h_valid  (h_valid),
+    .h_cmd    (h_cmd),
+    .h_eng    (h_eng),
+    .h_addr   (h_addr),
+    .h_data   (h_data),
+    .h_rdata  (h_rdata),
+    .status   (h_status)
+  );
+
+  /* verilator lint_off PINCONNECTEMPTY */
+  pe_core #(.N(4)) u_core (
+    .clk       (clk),
+    .rst_n     (rst_n),
+    .pin_in_lo (ui_in[7:3]),
+    .uio_in    (uio_in),
+    .uo_pins   (uo_out[6:0]),
+    .uio_out   (uio_out),
+    .uio_oe    (uio_oe),
+    .h_valid   (h_valid),
+    .h_cmd     (h_cmd),
+    .h_eng     (h_eng),
+    .h_addr    (h_addr),
+    .h_data    (h_data),
+    .h_rdata   (h_rdata),
+    .h_status  (h_status),
+    .dbg_flat  (),
+    .flags     ()
+  );
+  /* verilator lint_on PINCONNECTEMPTY */
+
+  assign uo_out[7] = miso;
+
+  wire _unused = &{ena, 1'b0};
 
 endmodule
