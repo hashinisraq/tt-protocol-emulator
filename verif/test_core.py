@@ -26,10 +26,13 @@ from protocols import (shift_segments, shift_read_bits, swd_line_reset, swd_read
                        spi_controller_wave, nec_words, IRReceiver, nec_decode,
                        manchester_frame, manchester_find, manchester_decode_wave,
                        uart_wave_parity, uart_decode_parity)
+from protocols import (crc8_smbus, i2c_pec_word, i2c_controller_gen, I2CTargetHost,  # noqa: E402
+                       usb_crc16, usb_packet, usb_ls_decode, can_tx_words, can_decode,
+                       can_stuff, can_frame_bits, CANNode)
 from sim import (Chip, CFG_FIELDS, N_CFG_REGS, WR_IMEM, WR_CFG, WR_TXF,  # noqa: E402
                  RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG)
 
-N = 4
+N = int(os.environ.get("N", "4"))    # engines in pe_core (silicon: 3)
 PROG_DIR = os.path.join(HERE, "..", "programs")
 READS = (RD_RXF, RD_STATUS, RD_DBG)
 
@@ -58,6 +61,7 @@ class Lockstep:
         self.ncycles = 0
         self.clk_started = False
         self.idle = (0, 0)            # (pins_lo, uio) driven when a cycle gives none
+        self.last = (0, 0, 0)         # outputs after the last cycle
 
     async def reset(self):
         d = self.dut
@@ -114,6 +118,7 @@ class Lockstep:
         if errs:
             raise AssertionError(f"lockstep mismatch at cycle {c} (op={op}):\n  " + "\n  ".join(errs))
         await FallingEdge(d.clk)
+        self.last = got
         return got, rtl_rd
 
     # ---------- host helpers (one transaction per cycle) ----------
@@ -623,6 +628,176 @@ async def test_uart_parity_and_rs485(dut):
 
 
 # ============================== constrained random ==============================
+# ============================== Batch B: SMBus PEC, I2C target, USB LS, CAN ==============================
+I2C_CFG = dict(clkdiv_int=2, set_base=12, set_count=2, out_base=12, out_count=1, in_base=12,
+               side_base=13)
+
+
+async def ls_i2c_ctrl(ls, tgt, words, max_cycles=20000):
+    pending, rx, settle = list(words), [], None
+    _, uio_out, uio_oe = ls.last
+    for _ in range(max_cycles):
+        sda, scl, uio_in = i2c_wired_and(uio_out, uio_oe, tgt)
+        tgt.step(sda, scl)
+        op = None
+        if pending and len(ls.model.eng[0].txf) < 4:
+            op = (WR_TXF, 0, 0, pending.pop(0))
+        elif ls.model.eng[0].rxf:
+            op = (RD_RXF, 0, 0, 0)
+        (_, uio_out, uio_oe), rd = await ls.cycle(op, 0, uio_in)
+        if op and op[0] == RD_RXF:
+            rx.append(rd & 0x1FF)
+        if settle is None and not pending and len(rx) == len(words):
+            settle = 300
+        if settle is not None:
+            settle -= 1
+            if settle == 0:
+                break
+    return rx
+
+
+@cocotb.test()
+async def test_smbus_pec(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    ls.idle = (0, 0b11)
+    await ls.load(0, prog("i2c_controller_pec.asm"), crc_poly=0x07, crc_width=8, crc_snoop_in=1,
+                  **I2C_CFG)
+    await ls.ctrl(0b0001, 0b0001)
+    tgt = I2CTarget(addr=0x50, pec=True)
+    A = 0x50 << 1
+    rx = await ls_i2c_ctrl(ls, tgt, [i2c_pec_word(A, start=True, pec_reset=True),
+                                     i2c_pec_word(0x10), i2c_pec_word(0xAB)])
+    _, pec = await ls.cycle((RD_DBG, 0, 5, 0), 0, i2c_wired_and(*ls.last[1:], tgt)[2])
+    assert pec == crc8_smbus([A, 0x10, 0xAB]), hex(pec)
+    rx += await ls_i2c_ctrl(ls, tgt, [i2c_pec_word(pec, stop=True)])
+    assert [w & 1 for w in rx] == [0] * 4 and tgt.mem[0x10] == 0xAB
+    rx = await ls_i2c_ctrl(ls, tgt, [i2c_pec_word(A, start=True, pec_reset=True),
+                                     i2c_pec_word(0x10), i2c_pec_word(A | 1, start=True),
+                                     i2c_pec_word(0xFF, ack_bit=0),
+                                     i2c_pec_word(0xFF, ack_bit=1, stop=True)])
+    assert (rx[3] >> 1) & 0xFF == 0xAB
+    _, chk = await ls.cycle((RD_DBG, 0, 5, 0), 0, i2c_wired_and(*ls.last[1:], tgt)[2])
+    assert chk == 0, hex(chk)
+    dut._log.info(f"SMBus PEC write/read ok (PEC {pec:#04x}), {ls.ncycles} cycles lockstep")
+
+
+@cocotb.test()
+async def test_i2c_target(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    ls.idle = (0, 0b11)
+    await ls.load(0, prog("i2c_target.asm"), in_base=12, out_base=12, out_count=1, jmp_pin=13,
+                  side_base=13, out_shr=1)
+    await ls.ctrl(0b0001, 0b0001)
+    host = I2CTargetHost(addr=0x42)
+    A = 0x42 << 1
+    ops = [("start",), ("write", A), ("write", 0x05), ("write", 0x11), ("write", 0x22), ("stop",),
+           ("start",), ("write", A), ("write", 0x05), ("start",), ("write", A | 1),
+           ("read", 0), ("read", 1), ("stop",),
+           ("start",), ("write", 0x20 << 1), ("stop",)]
+    results = []
+    gen = i2c_controller_gen(ops, 20, results)
+    pulls, uio_out, uio_oe, replies = next(gen), 0, 0, []
+    for _ in range(30000):
+        t_sda = bool(uio_oe & 1) and not (uio_out & 1)
+        t_scl = bool(uio_oe & 2) and not (uio_out & 2)
+        sda = 0 if (pulls[0] or t_sda) else 1
+        scl = 0 if (pulls[1] or t_scl) else 1
+        pulls = gen.send((sda, scl))
+        op = None
+        if replies and len(ls.model.eng[0].txf) < 4:
+            op = (WR_TXF, 0, 0, replies.pop(0))
+        elif ls.model.eng[0].rxf:
+            op = (RD_RXF, 0, 0, 0)
+        (_, uio_out, uio_oe), rd = await ls.cycle(op, 0, sda | (scl << 1))
+        if op and op[0] == RD_RXF:
+            r = host.on_rx(rd)
+            if r is not None:
+                replies.append(r)
+    assert results == [0, 0, 0, 0, 0, 0, 0, 0x11, 0x22, 1], results
+    assert host.mem[5:7] == bytes([0x11, 0x22]) and host.events.count("Sr") == 1
+    dut._log.info(f"I2C target: write, read with repeated START, NACKed address ok, "
+                  f"{ls.ncycles} cycles lockstep")
+
+
+@cocotb.test()
+async def test_usb_ls_tx(dut):
+    ls = Lockstep(dut)
+    await ls.reset()
+    await ls.load(0, prog("usb_ls_tx.asm"), clkdiv_int=2, clkdiv_frac=128, out_base=5,
+                  out_count=2, set_base=5, set_count=2, in_base=5, out_shr=1, autopull=1,
+                  pull_thresh=8)
+    await ls.ctrl(0b0001, 0b0001)
+    data = [0x01, 0xFF, 0xFF, 0x00, 0x7E, 0x3F]
+    pkts = [usb_packet(0x3, data), usb_packet(0x2)]
+    pending, levels = list(pkts[0]), []
+    for cyc in range(4000):
+        if cyc == 2600:
+            pending = list(pkts[1])
+        op = None
+        if pending and len(ls.model.eng[0].txf) < 4:
+            op = (WR_TXF, 0, 0, pending.pop(0))
+        (uo, _, _), _ = await ls.cycle(op)
+        levels.append((uo & 1, (uo >> 1) & 1))
+    got = usb_ls_decode(levels[10:], cpb=20)
+    assert [p for p, _ in got] == [pkts[0][1:], pkts[1][1:]], got
+    assert all(1.5 <= eop <= 2.5 for _, eop in got), got
+    dut._log.info(f"USB LS: DATA0 (stuffed) + ACK packets decoded, {ls.ncycles} cycles lockstep")
+
+
+async def can_lockstep(ls, node, words, cycles):
+    from collections import deque
+    pending, rx, delay, outs = list(words), {0: [], 1: []}, deque([1] * 3), (0, 0, 0)
+    for _ in range(cycles):
+        bus = (outs[0] & 1) & node.drive
+        node.step(bus)
+        delay.append(bus)
+        rxd = delay.popleft()
+        op = None
+        if pending and len(ls.model.eng[0].txf) < 4:
+            op = (WR_TXF, 0, 0, pending.pop(0))
+        else:
+            for e in (0, 1):
+                if ls.model.eng[e].rxf:
+                    op = (RD_RXF, e, 0, 0)
+                    break
+        outs, rd = await ls.cycle(op, rxd, 0)
+        if op and op[0] == RD_RXF:
+            rx[op[1]].append(rd)
+    raw = [(w >> k) & 1 for w in rx[1] for k in range(16)]
+    return rx[0], can_decode(raw)
+
+
+@cocotb.test()
+async def test_can(dut):
+    ls = Lockstep(dut)
+    cases = [("ack", dict(ack=True), 0x123, [0xDE, 0xAD, 0xBE, 0xEF]),
+             ("noack", dict(ack=False), 0x7FF, []),
+             ("arb", dict(ack=True, send=(0x100, [0x55])), 0x123, [0x01])]
+    for name, kw, ident, data in cases:
+        await ls.reset()
+        await ls.load(0, prog("can_tx.asm"), clkdiv_int=6, out_base=5, out_count=1, set_base=5,
+                      set_count=1, jmp_pin=0, out_shr=1, autopull=1, pull_thresh=16)
+        await ls.load(1, prog("can_rx.asm"), clkdiv_int=6, in_base=0, jmp_pin=0, in_shr=1,
+                      autopush=1, push_thresh=16)
+        await ls.ctrl(0b0011, 0b0011)
+        node = CANNode(60, bus_at_start=0, **kw)
+        words, ours = can_tx_words(ident, data)
+        res, frames = await can_lockstep(ls, node, words, 9000)
+        if name == "ack":
+            assert res == [0xFFFF] and node.received == [(ident, data, True)], (res, node.received)
+            assert frames == [(ident, data, True, 0)], frames
+        elif name == "noack":
+            assert res == [0xFFFE], res
+        else:
+            theirs = can_stuff(can_frame_bits(0x100, [0x55])) + [1]
+            first = next(i for i in range(len(ours)) if ours[i] == 1 and theirs[i] == 0)
+            assert res == [len(ours) - 1 - first], res
+            assert frames[0][:3] == (0x100, [0x55], True), frames
+        dut._log.info(f"CAN {name}: ok ({res}), {ls.ncycles} cycles lockstep")
+
+
 @cocotb.test()
 async def test_random_lockstep(dut):
     """Random programs + random config + random pins + random host traffic on all

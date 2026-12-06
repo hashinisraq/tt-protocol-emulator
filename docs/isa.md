@@ -1,14 +1,14 @@
 # Protocol Emulator ISA — Spec v0.1
 
 Project: `tt_um_hashinisraq_protoemu` · Target: Tiny Tapeout IHP CMOS5L, 8x4 tiles
-Status: v0.1 decisions locked — 16-bit data, 2 engines on silicon (core supports N=1..4), 32-bit host frames.
+Status: v0.1 decisions locked — 16-bit data, 3 engines on silicon (core supports N=1..4), 32-bit host frames.
 Golden model: `model/sim.py` is the executable reference for every rule below.
 
 ---
 
 ## 1. Overview
 
-The chip contains **N programmable engines** (silicon: N = 2; the RTL and model support N = 1..4). Each engine is a tiny
+The chip contains **N programmable engines** (silicon: N = 3; the RTL and model support N = 1..4). Each engine is a tiny
 processor that runs a short program (≤ 32 instructions) and controls pins with
 cycle-exact timing. Protocols (UART, SPI, I2C, …) are programs, not hardware.
 
@@ -327,7 +327,48 @@ byte; an empty FIFO holds the line low, which latches the LEDs.
   parity generator / checker (`CRC_INIT` 0 = even, 1 = odd). `uart_tx_rs485.asm` drives a
   DE pin one bit before the first start bit until one bit after the last stop bit.
 
-### 10.9 Protocol coverage summary
+### 10.9 Batch B programs
+
+- **`i2c_controller_pec.asm` (SMBus, 32 instructions).** The I2C controller with a 3-bit
+  flag header (`[15]` START, `[14]` STOP, `[13]` reset PEC). `CRC_POLY=0x07`, `CRC_WIDTH=8`,
+  `CRC_SNOOP_IN=1`: the CRC unit snoops the 8 data bits of each byte in both directions;
+  `crc off` / `crc on` around the 9th-bit `IN` keeps ACK bits out. Write: after the last data
+  byte the host reads `RD_DBG 5` and sends it as the PEC byte. Read: after the received PEC
+  byte `RD_DBG 5` is 0 when the PEC is correct.
+- **`i2c_target.asm` (32).** Waits for SCL, samples SDA at the rising edge and polls SDA while
+  SCL is high: a change means START (0xFFFE) or STOP (0xFFFF) and is pushed with
+  `push noblock`. After 8 bits the engine pushes the byte, holds SCL low (`side 1`) and waits
+  in `pull block` for the host reply (`[0]` ACK, `[8:1]` next byte to send, inverted, bit 7
+  first). Address match and the register map are host software. The first byte after a
+  0xFFFF/0xFFFE marker is the address byte.
+- **`usb_ls_tx.asm` (24).** 8 ticks per bit (`CLKDIV` 2.5 at 30 MHz = 12 MHz tick). A 0 bit
+  toggles D+/D- with `mov pins, ~pins`; Y counts consecutive 1s and inserts a stuffed 0 after
+  six. When the TX FIFO is empty at a byte boundary the engine sends EOP (SE0 two bits, J one
+  bit). The host sends SYNC, PID, data and CRC16 as bytes.
+- **`can_tx.asm` (24) and `can_rx.asm` (12).** 10 ticks per bit, sample point 70 %
+  (`CLKDIV` 6 = 500 kbit/s at 30 MHz). TX drives each bit, samples RXD at the sample point
+  and stops at the first mismatch (lost arbitration or bit error, RX word = bits remaining),
+  releases the bus in the ACK slot and reports ACK / no ACK, then waits 11+ recessive bits.
+  The monitor hard-syncs on SOF, re-syncs on every recessive-to-dominant edge and pushes the
+  raw sampled bit stream, 16 bits per word.
+
+### 10.10 Limits of the Batch B programs
+
+- **CAN**: stuffing and CRC-15 are done by the host. With 16-bit X/Y and no third scratch
+  register a program cannot count frame bits and a run length and keep the next bit at the
+  same time in 32 instructions. Not implemented: error frames, error counters, automatic
+  retransmission, the stuff-error check, extended (29-bit) IDs in the decoder (the TX program
+  itself is ID-length agnostic), and a full CAN receiver that ACKs (the monitor is listen-only).
+  An external CAN transceiver is needed.
+- **USB**: transmit only, low speed only, no CRC generation in hardware (the CRC unit has no
+  "append" path). A USB receiver needs edge-based resync plus destuffing and does not fit
+  alongside the transmitter; it is a candidate for the free die area (§13).
+- **I2C target**: 7-bit addresses, SCL is stretched for every byte while the host replies
+  (host latency sets the throughput); no 10-bit addressing or general call in the engine
+  (the host can implement both).
+- **SMBus**: PEC only; ARP and alert are host software.
+
+### 10.11 Protocol coverage summary
 
 See the protocol table in README.md (kept as the single up-to-date list). Every protocol is
 verified against an independent reference device in `model/protocols.py`, in the golden model
@@ -340,7 +381,8 @@ Measured (Yosys + IHP sg13g2 typical library, flop-based IMEM):
 | Engines | Cell area | Cells | Result in 8x4 (≈1.0 mm²) |
 |---|---|---|---|
 | 4 | ~487,000 µm² | 29.8K | fails global placement at 60% target density |
-| 2 | ~248,000 µm² | 15.0K | chosen for silicon: 27.6 % utilisation after place and route |
+| 3 | ~359,000 µm² | - | **chosen for silicon** (December 2026): about 41-45 % expected after place and route |
+| 2 | ~248,000 µm² | 15.0K | first silicon build: 27.6 % utilisation after place and route, about 30 % of the die empty |
 
 About 4,000 of the 4-engine flops come from IMEM and FIFOs; IHP's only flop is a
 reset flop (`dfrbpq`), so flop storage dominates area. An SRAM-macro IMEM would be
@@ -357,7 +399,8 @@ Original estimate (kept for reference):
 | Host SPI + config + pin mux | ~3K |
 | **Total** | **~25K of ~32K budget** |
 
-If over budget: drop to 2 engines, or move IMEM to an IHP SRAM macro.
+If over budget: drop to 2 engines, or move IMEM to an IHP SRAM macro. The 2-engine build left
+about 30 % of the die empty, so a 3rd engine was added.
 
 ---
 
@@ -382,12 +425,18 @@ Post-layout STA (LibreLane):
 Fmax at sign-off: fast ~81 MHz, typical ~62 MHz, slow ~39 MHz. The chip is specified at
 30 MHz across corners and runs at 60 MHz in typical conditions.
 
-Utilisation 27.6 % (23,307 cells, 2,127 flip-flops, about 2,000 hold-fix delay cells).
+Numbers above are from the 2-engine build. Utilisation 27.6 % (23,307 cells, 2,127
+flip-flops, about 2,000 hold-fix delay cells). The 3-engine build is re-signed off at the
+same 30 MHz target; its results replace these when the GDS run completes.
 Remaining warnings: max-slew (80, slow corner) and max-cap (36) violations, to be reduced.
 
 ## 13. Open decisions
 
-1. Engines: 2 on silicon (4 did not fit at 60% placement density).
+1. Engines: 3 on silicon (4 did not fit at 60% placement density; 2 left 30 % of the die empty).
 2. Data width: 16 bits (chosen for area) vs 32.
 3. Line coder + bit stuffing (USB/10BASE-T helpers): stretch, after core is hardened.
 4. IMEM: flops first; SRAM only if area forces it.
+5. Free die area: used for the 3rd engine. A USB/CAN helper (hardware destuffing and CRC
+   append) is no longer planned.
+6. Layout before freeze: clean up max slew / max cap warnings. Placement density stays at
+   60 % (3 engines need the margin).

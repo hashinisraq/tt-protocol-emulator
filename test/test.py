@@ -135,8 +135,10 @@ async def test_host_readback(dut):
     await h.start()
     await h.frame(EXEC, 0, 0, assemble("set x, 21").words[0])
     await h.frame(EXEC, 1, 0, assemble("set y, 7").words[0])
+    await h.frame(EXEC, 2, 0, assemble("set x, 30").words[0])
     assert await h.read(RD_DBG, 0, 1) == 21
     assert await h.read(RD_DBG, 1, 2) == 7
+    assert await h.read(RD_DBG, 2, 1) == 30
     status = (await h.frame(NOP)) & 0xFFFF
     assert status == 0, f"status={status:#06x}"
 
@@ -184,9 +186,10 @@ async def test_spi_controller_loopback_via_spi(dut):
 
 
 @cocotb.test()
-async def test_concurrent_uart_and_i2c_via_spi(dut):
-    """Both engines at once, loaded over SPI: engine 0 UART TX on uo[0],
-    engine 1 I2C controller on uio[0]/uio[1] talking to an I2C target."""
+async def test_concurrent_three_engines_via_spi(dut):
+    """All three engines at once, loaded over SPI: engine 0 UART TX on uo[0],
+    engine 1 I2C controller on uio[0]/uio[1] talking to an I2C target,
+    engine 2 SPI controller with MOSI (uo[2]) looped back to MISO (ui[3])."""
     h = Host(dut)
     await h.start()
     tgt = I2CTarget(addr=0x50, stretch=10)
@@ -197,11 +200,14 @@ async def test_concurrent_uart_and_i2c_via_spi(dut):
         return uio_in
 
     h.uio_device = bus
+    h.loopback = (2, 0)
     DIV = 4
     await h.load(0, prog("uart_tx.asm"), clkdiv_int=DIV, out_base=5, out_count=1,
                  side_base=5, out_shr=1)
     await h.load(1, prog("i2c_controller.asm"), clkdiv_int=2, set_base=12, set_count=2,
                  out_base=12, out_count=1, in_base=12, side_base=13)
+    await h.load(2, prog("spi_mode0.asm"), clkdiv_int=2, side_base=6, out_base=7, out_count=1,
+                 in_base=0, autopull=1, autopush=1, pull_thresh=8, push_thresh=8)
     samples = []
 
     async def monitor():
@@ -210,18 +216,24 @@ async def test_concurrent_uart_and_i2c_via_spi(dut):
             samples.append(int(dut.uo_out.value) & 1)
 
     mon = cocotb.start_soon(monitor())
-    await h.frame(CTRL, 0, 0, 0x0033)              # restart + enable engines 0 and 1
+    await h.frame(CTRL, 0, 0, 0x0077)              # restart + enable engines 0, 1 and 2
     A = 0x50 << 1
     for w in (i2c_word(A, start=True), i2c_word(0x08), i2c_word(0xC0),
               i2c_word(0xDE, stop=True)):
         await h.frame(WR_TXF, 1, 0, w)
     for b in (0x4F, 0x4B):                         # "OK" on the UART meanwhile
         await h.frame(WR_TXF, 0, 0, b)
+    for b in (0xA5, 0x3C):                         # and SPI loopback bytes
+        await h.frame(WR_TXF, 2, 0, b << 8)
     await ClockCycles(dut.clk, 3000)
     mon.cancel()
     acks = []
     while (await h.frame(NOP)) & (1 << 5):         # engine 1 RX FIFO not empty
         acks.append(await h.read(RD_RXF, 1) & 1)
+    spi = []
+    while (await h.frame(NOP)) & (1 << 6):         # engine 2 RX FIFO not empty
+        spi.append(await h.read(RD_RXF, 2) & 0xFF)
     assert uart_decode(samples, DIV * 8) == [0x4F, 0x4B]
     assert acks == [0, 0, 0, 0], f"acks={acks}"
     assert tgt.mem[0x08:0x0A] == bytes([0xC0, 0xDE])
+    assert spi == [0xA5, 0x3C], f"spi={[hex(v) for v in spi]}"
