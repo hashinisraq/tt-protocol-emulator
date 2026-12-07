@@ -381,7 +381,7 @@ Measured (Yosys + IHP sg13g2 typical library, flop-based IMEM):
 | Engines | Cell area | Cells | Result in 8x4 (≈1.0 mm²) |
 |---|---|---|---|
 | 4 | ~487,000 µm² | 29.8K | fails global placement at 60% target density |
-| 3 | ~359,000 µm² | - | **chosen for silicon** (December 2026): about 41-45 % expected after place and route |
+| 3 | ~359,000 µm² | 38.7K | **chosen for silicon**: 44.3 % utilisation after place and route |
 | 2 | ~248,000 µm² | 15.0K | first silicon build: 27.6 % utilisation after place and route, about 30 % of the die empty |
 
 About 4,000 of the 4-engine flops come from IMEM and FIFOs; IHP's only flop is a
@@ -420,15 +420,16 @@ Post-layout STA (LibreLane):
 | Run | CLOCK_PERIOD | fast slack | typ slack | slow slack | Result |
 |---|---|---|---|---|---|
 | 60 MHz attempt | 16.667 ns | +6.1 ns | +0.3 ns | -9.3 ns | failed setup in the slow corner only |
-| **sign-off** | **33.333 ns** | +21.0 ns | +17.2 ns | +7.7 ns | **all corners met, hold met** |
+| sign-off, 2 engines | 33.333 ns | +21.0 ns | +17.2 ns | +7.7 ns | all corners met, hold met |
+| **sign-off, 3 engines** | **33.333 ns** | +20.5 ns | +16.2 ns | +6.4 ns | **all corners met, hold met (worst +0.11 ns, fast)** |
 
-Fmax at sign-off: fast ~81 MHz, typical ~62 MHz, slow ~39 MHz. The chip is specified at
-30 MHz across corners and runs at 60 MHz in typical conditions.
+Fmax at sign-off (3 engines): fast ~78 MHz, typical ~58 MHz, slow ~37 MHz. The chip is specified at
+30 MHz across corners.
 
-Numbers above are from the 2-engine build. Utilisation 27.6 % (23,307 cells, 2,127
-flip-flops, about 2,000 hold-fix delay cells). The 3-engine build is re-signed off at the
-same 30 MHz target; its results replace these when the GDS run completes.
-Remaining warnings: max-slew (80, slow corner) and max-cap (36) violations, to be reduced.
+3 engines: utilisation 44.3 % (38,655 cells, 3,105 flip-flops, 2,863 hold-fix delay cells,
+wire length 2.8 m). gds job 3 h 1 min, whole workflow 4 h 11 min (limit 6 h per job).
+Remaining warnings: max-slew (714, slow corner; 55 typical, 5 fast) and max-cap (195),
+to be reduced before freeze.
 
 ## 13. Open decisions
 

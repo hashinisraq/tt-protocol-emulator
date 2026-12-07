@@ -19,6 +19,30 @@ SPI - so new protocols can be added **after fabrication**.
 
 Full specification: [docs/isa.md](docs/isa.md)
 
+## Start here
+
+No hardware needed: the examples run on the cycle-accurate model through the same SPI
+frame protocol as the chip.
+
+```bash
+python3 examples/01_uart_hello.py       # UART TX at 115200
+python3 examples/02_i2c_registers.py    # I2C register write/read
+python3 examples/03_three_protocols.py  # UART + I2C + SPI on 3 engines at once
+python3 examples/04_new_protocol.py     # a new protocol (PWM) written in 7 instructions
+```
+
+```python
+from protoemu import ProtoEmu, SimTransport      # real chip: SpiTransport(xfer)
+from drivers import UartTx, I2CController
+
+emu = ProtoEmu(SimTransport())
+UartTx(emu, 0, tx="uo0", baud=115200).write(b"Hello")
+i2c = I2CController(emu, 1, sda="uio0", scl="uio1", freq=400000)
+```
+
+The [user guide](docs/user_guide.md) covers the demo board (RP2350, MicroPython), the host
+API, the ready-made drivers and how to add a protocol that does not exist yet.
+
 ## Supported protocols
 
 | Protocol | Program | Instr. | Verified against |
@@ -79,7 +103,9 @@ Flexibility highlights:
 | `model/` | `asm.py` assembler, `sim.py` cycle-accurate golden model, `protocols.py` reference devices, model tests |
 | `verif/` | lockstep RTL-vs-model testbench (cocotb), `i2c_rtl/` third-party RTL target test |
 | `test/` | Tiny Tapeout full-chip tests over SPI (also run as gate-level tests) |
-| `docs/` | `isa.md` specification, `info.md` datasheet page |
+| `host/` | host driver `protoemu.py` (simulator or real SPI), protocol drivers `drivers.py`, MicroPython program export, driver tests |
+| `examples/` | runnable examples (UART, I2C, three protocols at once, a new protocol) |
+| `docs/` | `isa.md` specification, `user_guide.md`, `info.md` datasheet page |
 
 ## Verification
 
@@ -119,24 +145,27 @@ cd test && make
 # I2C program vs third-party RTL target
 cd verif/i2c_rtl && make
 
+# host driver tests and examples
+python3 host/test_host.py
+python3 examples/03_three_protocols.py
+
 # assemble a program
 python3 model/asm.py programs/uart_tx.asm
 ```
 
 ## Implementation results
 
-Last completed Tiny Tapeout / LibreLane run (2-engine build): `gds`, `precheck` (10/10) and
-gate-level tests (4/4) pass. The silicon build now has 3 engines (synthesis: about 359K µm²,
-about 41-45 % expected); the table is updated when its GDS run completes.
+Final Tiny Tapeout / LibreLane run (3 engines): `gds`, `precheck` (10/10) and gate-level
+tests (4/4) pass.
 
 | Item | Value |
 |---|---|
 | Process / area | IHP SG13CMOS5L, 8x4 tiles (about 1.0 mm²) |
-| Engines | 2 in this run; 3 in the current build (4 exceeded 8x4 placement density, see [docs/isa.md §11](docs/isa.md)) |
-| Utilisation | 27.6 % (23,307 cells, 2,127 flip-flops) |
+| Engines | 3 (4 exceeded 8x4 placement density, see [docs/isa.md §11](docs/isa.md)) |
+| Utilisation | 44.3 % (38,655 cells, 3,105 flip-flops, wire length 2.8 m) |
 | Clock (sign-off) | 30 MHz, all corners (CLOCK_PERIOD 33.333 ns), hold met in all corners |
-| Setup slack at 30 MHz | fast +21.0 ns, typical +17.2 ns, slow +7.7 ns |
-| Fmax per corner | fast ~81 MHz, typical ~62 MHz, slow ~39 MHz |
+| Setup slack at 30 MHz | fast +20.5 ns, typical +16.2 ns, slow +6.4 ns |
+| Fmax per corner | fast ~78 MHz, typical ~58 MHz, slow ~37 MHz |
 
 ![Layout](docs/layout.jpg)
 
