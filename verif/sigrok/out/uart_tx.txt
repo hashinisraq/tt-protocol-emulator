@@ -1,0 +1,6 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/uart_tx.vcd -P uart:tx=uo0:baudrate=3125000:format=hex -A uart=tx-data
+uart-1: 55
+uart-1: A3
+uart-1: 00
+uart-1: FF
+uart-1: 0F

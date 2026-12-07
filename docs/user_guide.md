@@ -93,7 +93,9 @@ programs again after switching projects.
 | `clock_divider(f_clk, tick_hz)` | `(clkdiv_int, clkdiv_frac)` for a tick rate |
 
 Config field names are the keys of `CFG_FIELDS` (`out_base`, `in_base`, `set_base`,
-`side_base`, `jmp_pin`, `out_shr`, `autopull`, `crc_poly`, ...), described in isa.md §7.
+`side_base`, `jmp_pin`, `out_shr`, `autopull`, `crc_poly`, `linecode`, `stuff_n`, ...),
+described in isa.md §7. The line coder (NRZ / NRZI / Manchester, bit stuffing) is described
+in isa.md §8.1; `usb_ls_tx_lc.asm`, `hdlc_tx.asm` and `can_rx_lc.asm` show how to use it.
 
 ## 6. Ready-made drivers (`host/drivers.py`)
 

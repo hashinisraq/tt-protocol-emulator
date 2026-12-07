@@ -43,7 +43,8 @@ CFG_FIELDS = {
     "wrap_bottom": (6, 0, 5),  "wrap_top":    (6, 5, 5),
     "crc_poly":    (7, 0, 16), "crc_init":    (8, 0, 16),
     "crc_width":   (9, 0, 5),  "crc_reflect": (9, 5, 1),  "crc_snoop_in": (9, 6, 1),
-    "linecode":    (10, 0, 2), "stuff_n":     (10, 2, 4),
+    "linecode":    (10, 0, 2), "stuff_n":     (10, 2, 4),  "stuff_any":  (10, 6, 1),
+    "lc_diff":     (10, 7, 1),
 }
 N_CFG_REGS = 11
 
@@ -75,6 +76,7 @@ class Engine:
         self.crc_pend = None                  # bits fed by the previous clock's instruction
         self.crc_read = 0                     # CRC value instructions see this clock
         self.irq = False
+        self.lc_reset(0)
         self.txf.clear()
         self.rxf.clear()
 
@@ -101,6 +103,49 @@ class Engine:
     @property
     def crc_mask(self):
         return (1 << self.crc_width) - 1
+
+    # ---------- line coder (LINECODE register, docs/isa.md §8.1) ----------
+    def lc_reset(self, level):
+        self.lc_lvl, self.lc_run, self.lc_last = level & 1, 0, 0
+        self.lc_stuff, self.lc_half, self.lc_h1 = 0, 0, 0
+
+    def lc_emit(self, raw=None, level=None):
+        """Drive the line: NRZ level = raw bit, NRZI toggles on 0, Manchester gives level."""
+        mode = self.f("linecode")
+        if mode == 1:
+            self.lc_lvl = raw
+        elif mode == 2:
+            if raw == 0:
+                self.lc_lvl ^= 1
+        else:
+            self.lc_lvl = level
+        diff = self.f("lc_diff")
+        self.chip.drive(self.idx, self.f("out_base"), 2 if diff else 1,
+                        self.lc_lvl | ((self.lc_lvl ^ 1) << 1))
+
+    def lc_count(self, bit):
+        """Run-length bookkeeping after a data bit; arms a stuff bit after STUFF_N."""
+        if self.f("stuff_any"):
+            self.lc_run = min(15, self.lc_run + 1) if bit == self.lc_last else 1
+        else:
+            self.lc_run = min(15, self.lc_run + 1) if bit else 0
+        self.lc_last = bit
+        n = self.f("stuff_n")
+        if n and self.lc_run >= n:
+            self.lc_stuff = 1
+
+    def jmp_pin_cond(self):
+        """JMP PIN: pin high; with the line coder on, pin equal to the line level
+        (TX: the bus matches what we drive; RX: no edge since the last sample)."""
+        p = self.chip.pin_in(self.f("jmp_pin"))
+        return p == self.lc_lvl if self.f("linecode") else p == 1
+
+    def lc_stuff_bit(self):
+        return (self.lc_last ^ 1) if self.f("stuff_any") else 0
+
+    def lc_after_stuff(self, bit):
+        self.lc_stuff, self.lc_last = 0, bit
+        self.lc_run = 1 if self.f("stuff_any") else 0
 
     # ---------- helpers ----------
     def read_pins(self, base, n):
@@ -211,8 +256,9 @@ class Engine:
         if op == 0:                                            # JMP
             cond, addr = args >> 5, args & 31
             take = [True, self.x == 0, self.x != 0, self.y == 0, self.y != 0,
-                    self.x != self.y, chip.pin_in(self.f("jmp_pin")) == 1,
-                    self.osr_cnt < self.pull_thresh][cond]
+                    self.x != self.y, self.jmp_pin_cond(),
+                    self.osr_cnt < self.pull_thresh
+                    or (self.lc_stuff and self.f("linecode") in (1, 2))][cond]
             if cond == 2:
                 self.x = (self.x - 1) & MASK16
             if cond == 4:
@@ -237,6 +283,9 @@ class Engine:
 
         if op == 2:                                            # IN
             src, n = args >> 5, min((args & 31) or 16, 16)
+            mode = self.f("linecode")
+            if mode and src == 0 and n == 1:
+                return self.lc_in()
             will_push = self.f("autopush") and min(16, self.isr_cnt + n) >= self.push_thresh
             if will_push and len(self.rxf) >= FIFO_DEPTH:
                 return True, None
@@ -250,6 +299,9 @@ class Engine:
 
         if op == 3:                                            # OUT
             dst, n = args >> 5, min((args & 31) or 16, 16)
+            mode = self.f("linecode")
+            if mode and dst == 0 and n == 1:
+                return self.lc_out()
             if self.f("autopull") and self.osr_cnt >= self.pull_thresh:
                 if not self.txf:
                     return True, None
@@ -343,6 +395,72 @@ class Engine:
             self.crc_on = False
         elif sub == 5:
             self.irq = True
+        elif sub == 6:
+            self.lc_reset(args & 1)
+        return False, None
+
+    # ---------- line-coded OUT pins, 1 / IN pins, 1 ----------
+    # A "slip" (stuff bit, Manchester first half) executes normally (pins, delay, PC)
+    # but consumes no data: OSR / ISR and their counters are unchanged, no CRC feed.
+    def lc_out(self):
+        mode = self.f("linecode")
+        if mode != 3 and self.lc_stuff:                        # insert a stuff bit
+            raw = self.lc_stuff_bit()
+            self.lc_emit(raw=raw)
+            self.lc_after_stuff(raw)
+            return False, None
+        if self.f("autopull") and self.osr_cnt >= self.pull_thresh:
+            if not self.txf:
+                return True, None
+            self.osr, self.osr_cnt = self.txf.popleft(), 0
+        b = (self.osr & 1) if self.f("out_shr") else (self.osr >> 15) & 1
+        if mode == 3 and not self.lc_half:                     # Manchester first half
+            self.lc_emit(level=b ^ 1)
+            self.lc_half = 1
+            return False, None
+        self.shift_out(1)
+        if mode == 3:
+            self.lc_emit(level=b)
+            self.lc_half = 0
+        else:
+            self.lc_emit(raw=b)
+            self.lc_count(b)
+        return False, None
+
+    def lc_error(self):
+        """RX line error: IRQ, drop the partial ISR, continue at WRAP_BOTTOM."""
+        self.irq = True
+        self.isr, self.isr_cnt = 0, 0
+        return False, self.f("wrap_bottom")
+
+    def lc_in(self):
+        mode = self.f("linecode")
+        s = self.chip.pin_in(self.f("in_base") % NPINS)
+        if mode == 3 and not self.lc_half:                     # Manchester first half
+            self.lc_h1, self.lc_half, self.lc_lvl = s, 1, s
+            return False, None
+        bit = s if mode != 2 else int(s == self.lc_lvl)
+        if mode != 3 and self.lc_stuff:                        # drop the stuff bit
+            self.lc_lvl = s
+            err = bit != self.lc_stuff_bit()
+            self.lc_after_stuff(bit)
+            if err:                                            # stuff error (flag, EOF, idle)
+                return self.lc_error()
+            return False, None
+        will_push = self.f("autopush") and min(16, self.isr_cnt + 1) >= self.push_thresh
+        if will_push and len(self.rxf) >= FIFO_DEPTH:
+            return True, None
+        if mode == 3:
+            self.lc_half, self.lc_lvl = 0, s
+            if self.lc_h1 == s:                                # code violation
+                return self.lc_error()
+        else:
+            self.lc_lvl = s
+            self.lc_count(bit)
+        self.shift_in(bit, 1)
+        if will_push:
+            self.rxf.append(self.isr)
+            self.isr, self.isr_cnt = 0, 0
         return False, None
 
 
@@ -438,6 +556,8 @@ class Chip:
     def host(self, cmd, eng=0, addr=0, data=0):
         """Transaction-level model of one 32-bit SPI frame. Returns read data directly."""
         e = self.eng[eng] if eng < self.n else None
+        if e is None and cmd not in (RD_STATUS, CTRL):
+            return 0                                   # no such engine: ignored, reads 0
         if cmd == WR_IMEM:
             e.imem[addr & 31] = data & MASK16
         elif cmd == WR_CFG:

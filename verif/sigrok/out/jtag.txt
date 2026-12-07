@@ -1,0 +1,2 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/jtag.vcd -P jtag:tck=uo1:tdi=uo2:tms=uo3:tdo=ui3 -A jtag=bitstring-tdo
+jtag-1: DR TDO: 00011011101000000001010001110111 (0x1ba01477), 32 bits

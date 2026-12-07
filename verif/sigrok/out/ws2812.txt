@@ -1,0 +1,3 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/ws2812.vcd -P rgb_led_ws281x:din=uo1 -A rgb_led_ws281x=rgb
+rgb_led_ws281x-1: #00ff80
+rgb_led_ws281x-1: #7e01a5

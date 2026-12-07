@@ -81,8 +81,8 @@ Shared between engines: **FLAGS[7:0]** (sync between engines, readable by host).
 | 011 | `!y` | Y == 0 |
 | 100 | `y--` | Y != 0, then Y = Y − 1 |
 | 101 | `x!=y` | X != Y |
-| 110 | `pin` | JMP_PIN is high |
-| 111 | `!osre` | OSR not empty (OSR_CNT < PULL_THRESH) |
+| 110 | `pin` | JMP_PIN is high; with LINECODE on: JMP_PIN equals the line level (§8.1) |
+| 111 | `!osre` | OSR not empty (OSR_CNT < PULL_THRESH), or a TX stuff bit is pending |
 
 ### 4.2 WAIT pol, src, idx
 
@@ -126,7 +126,8 @@ STATUS = all ones if TX FIFO empty, else zeros.
 | 011 | `crc on` | CRC snoops shifted bits (OUT or IN, per CRC_CFG) — see §6 CRC pipeline |
 | 100 | `crc off` | stop snooping |
 | 101 | `irq` | set host-visible IRQ bit for this engine |
-| 110–111 | — | reserved |
+| 110 | `lc reset [0\|1]` | line coder: line level = idx[0], run count, stuff and Manchester state cleared |
+| 111 | — | reserved |
 
 ---
 
@@ -179,7 +180,7 @@ Assembler syntax: `OUT pins, 1  side 0 [3]`
 | 0x7 | CRC_POLY | [15:0] polynomial (normal form) |
 | 0x8 | CRC_INIT | [15:0] initial value |
 | 0x9 | CRC_CFG | WIDTH[4:0] (1–16) REFLECT[5] SNOOP_SRC[6] (0=OUT, 1=IN) |
-| 0xA | LINECODE | MODE[1:0] (none/NRZI/Manchester) STUFF_N[5:2] (0=off) — *stretch* |
+| 0xA | LINECODE | MODE[1:0] (0 off, 1 NRZ, 2 NRZI, 3 Manchester) STUFF_N[5:2] (0 = no stuffing) STUFF_ANY[6] LC_DIFF[7] (§8.1) |
 
 OUT_SHR / IN_SHR: 1 = shift right (LSB first), 0 = shift left (MSB first).
 
@@ -193,6 +194,35 @@ OUT_SHR / IN_SHR: 1 = shift right (LSB first), 0 = shift left (MSB first).
 | 5–11 | uo[0]–uo[6] | output only |
 | 12–19 | uio[0]–uio[7] | bidirectional (open-drain capable via PINDIRS) |
 | — | ui[0..2], uo[7] | reserved: host SPI (SCK, CS_N, MOSI, MISO) |
+
+### 8.1 Line coder (LINECODE register)
+
+A small encoder/decoder between the shift registers and the pins, per engine. It only acts
+on `OUT pins, 1` and `IN pins, 1`; every other instruction is unchanged, and MODE 0 is the
+original behaviour.
+
+| MODE | `OUT pins, 1` drives | `IN pins, 1` returns |
+|---|---|---|
+| 1 NRZ | the bit | the pin |
+| 2 NRZI | toggles the line on 0, holds on 1 (USB convention) | 1 if the pin equals the last sample, else 0 |
+| 3 Manchester | two OUTs per bit: first half = ~bit, second half = bit (IEEE 802.3) | two INs per bit: bit = second-half sample |
+
+- **Bit stuffing** (MODE 1, 2; STUFF_N ≠ 0). STUFF_ANY 0: after STUFF_N consecutive 1s a 0
+  is inserted (USB 6, HDLC 5). STUFF_ANY 1: after STUFF_N equal bits the complement is
+  inserted (CAN 5). The count covers data bits since `lc reset`.
+- **Slip.** A stuff bit (TX inserts, RX removes) and a Manchester first half execute the
+  instruction normally (pins, delay, PC) but consume no data: OSR / ISR, their counters and
+  the CRC are unchanged. So loops should end on FIFO / OSR state (`jmp !osre`,
+  `mov x, status`), not on X / Y counts; `jmp !osre` also stays true while a stuff bit is
+  pending, so the last stuff bit is never lost.
+- **LC_DIFF**: OUT drives OUT_BASE = level and OUT_BASE + 1 = ~level (USB D+ / D-).
+- **RX line error**: a stuff bit with the wrong value (HDLC flag or abort, CAN end of frame,
+  USB idle after EOP) or a Manchester half pair without a transition sets IRQ, clears the
+  ISR (drops the partial word) and continues at WRAP_BOTTOM, where the program re-syncs.
+- **`jmp pin`** with MODE ≠ 0 is true when JMP_PIN equals the line level: on TX, the bus
+  matches what this engine drives; on RX, no edge since the last sample.
+- `lc reset [level]` (SYS 110) starts a frame: line level, run count and Manchester phase.
+- Area: about 11K µm² for 3 engines (370.6K vs 359.3K µm² synthesized).
 
 ---
 
@@ -278,7 +308,7 @@ Verified against two independent targets:
 - a behavioral I2C target (model/protocols.py), in the model and in RTL lockstep:
   write, register-pointer set, repeated-START read with ACK/NACK, wrong-address NACK,
   25-cycle clock stretching;
-- a third-party RTL I2C target (OpenCores `i2cSlave`, verif/i2c_rtl), with the program
+- a third-party RTL I2C target (OpenCores `i2cSlave`, local check: not redistributed, harness in verif/i2c_rtl), with the program
   loaded over the host SPI exactly as on the demo board: 3-byte write, 4-byte
   auto-increment read with repeated START and final NACK, wrong-address NACK.
 
@@ -360,15 +390,64 @@ byte; an empty FIFO holds the line low, which latches the LEDs.
   retransmission, the stuff-error check, extended (29-bit) IDs in the decoder (the TX program
   itself is ID-length agnostic), and a full CAN receiver that ACKs (the monitor is listen-only).
   An external CAN transceiver is needed.
-- **USB**: transmit only, low speed only, no CRC generation in hardware (the CRC unit has no
-  "append" path). A USB receiver needs edge-based resync plus destuffing and does not fit
-  alongside the transmitter; it is a candidate for the free die area (§13).
+- **USB**: low speed only, CRC16 by the host. `usb_ls_tx.asm` does stuffing in software;
+  with the line coder (§8.1) `usb_ls_tx_lc.asm` and the receiver `usb_ls_rx.asm` do it in
+  hardware (§10.11).
 - **I2C target**: 7-bit addresses, SCL is stretched for every byte while the host replies
   (host latency sets the throughput); no 10-bit addressing or general call in the engine
   (the host can implement both).
 - **SMBus**: PEC only; ARP and alert are host software.
 
-### 10.11 Protocol coverage summary
+### 10.11 Line coder programs
+
+- **`usb_ls_tx_lc.asm` (14) / `usb_ls_rx.asm` (7).** NRZI and stuffing in hardware; the TX
+  program only moves bits and makes the EOP (24 instructions with stuffing in software).
+  RX: SYNC edge sets the timing, the idle J after EOP is a stuff error that ends the packet
+  (marker 0xFFFF). Tested TX to RX on the chip and against the independent decoder.
+- **`hdlc_tx.asm` (21) / `hdlc_rx.asm` (7).** Flags by SET (never stuffed), zero insertion
+  and deletion by the line coder, flag detection by the RX stuff error. FCS-16 by the host.
+- **`can_rx_lc.asm` (7).** Destuffed CAN monitor: the host gets SOF to CRC without stuff
+  bits; end of frame is the stuff error at the sixth recessive bit.
+- **`manchester_tx_lc.asm` (1).** One instruction; half bit = 1 + delay ticks, so up to
+  f_clk / 2 bit/s.
+
+Limits: no per-bit clock recovery in these RX programs yet (timing from the first edge, as
+for crystal-timed links over one packet); CRC append in hardware is still a program task;
+a continuous stream is limited by the host link (about 1 Mbit/s of payload through the
+FIFOs at 30 MHz).
+
+### 10.12 Phase 3 programs
+
+| Program | Instr. | Notes |
+|---|---|---|
+| `dmx512_tx.asm` | 17 | tick 1 us: BREAK 96 us, MAB 12 us, 8N2 slots; a packet ends when the FIFO runs empty |
+| `lin_master.asm` | 14 | TX word bit 0 requests BREAK (13 bits) + delimiter; PID parity and checksum by the host |
+| `modbus_rtu_tx.asm` | 24 | CRC unit POLY 0x8005 / INIT 0xFFFF fed LSB first holds the bit-reversed Modbus CRC; `mov osr, ::crc` sends it low byte first |
+| `wiegand_tx.asm` | 12 | 50 us pulses, 2 ms bit period at tick 10 us; header word = bit count - 1 |
+| `dali_tx.asm` | 8 | start bit by SET, 16 bits by the line coder in Manchester mode (32 OUTs) |
+| `i2s_tx.asm` | 9 | side-set drives BCLK and WS; WS changes one BCLK before the MSB |
+| `quadrature.asm` | 11 | pushes the new A/B state on every change; host counts |
+| `pwm.asm` | 8 | high = H + 2, low = L + 6 ticks |
+| `dshot.asm` | 9 | 16 ticks per bit: 1 = 12 high, 0 = 6 high |
+| `microwire.asm` | 12 | SPI mode 0 with CS active high |
+
+MIDI (UART at 31,250 baud) and RC-5 (on `ir_tx.asm` + `pulse_capture.asm`) need no new
+program.
+
+### 10.13 Logic analyzer
+
+`logic_analyzer.asm` (3 instructions): `wait 1 pin 0`, `wait 0 pin 0` (falling-edge trigger),
+then `in pins, 1` in the wrap loop with AUTOPUSH, PUSH_THRESH 16, IN_SHR 1. One sample per
+tick, 16 samples per RX word; `in pins, n` gives n channels. IN_BASE may point at `uo` pins:
+the engine inputs see all 20 pins (outputs fed back through the synchronizer), so one engine
+can record what another engine drives, with a 2-clock synchronizer delay.
+
+Gap-free capture needs the host to drain the RX FIFO faster than words are made. With the
+pipelined frame loop in `examples/05_logic_analyzer.py` one RX read costs 2 SPI frames
+(64 SCK cycles plus gaps), so CLKDIV >= 2 x frame time / 16. If the FIFO fills, `in` stalls:
+the samples stay correct but the timeline gets a gap; there is no overflow flag.
+
+### 10.13 Protocol coverage summary
 
 See the protocol table in README.md (kept as the single up-to-date list). Every protocol is
 verified against an independent reference device in `model/protocols.py`, in the golden model
@@ -381,7 +460,8 @@ Measured (Yosys + IHP sg13g2 typical library, flop-based IMEM):
 | Engines | Cell area | Cells | Result in 8x4 (≈1.0 mm²) |
 |---|---|---|---|
 | 4 | ~487,000 µm² | 29.8K | fails global placement at 60% target density |
-| 3 | ~359,000 µm² | 38.7K | **chosen for silicon**: 44.3 % utilisation after place and route |
+| 3 + line coder | ~371,000 µm² | - | **current build** (December 2026), GDS run pending |
+| 3 | ~359,000 µm² | 38.7K | silicon build before the line coder: 44.3 % utilisation after place and route |
 | 2 | ~248,000 µm² | 15.0K | first silicon build: 27.6 % utilisation after place and route, about 30 % of the die empty |
 
 About 4,000 of the 4-engine flops come from IMEM and FIFOs; IHP's only flop is a
@@ -435,7 +515,7 @@ to be reduced before freeze.
 
 1. Engines: 3 on silicon (4 did not fit at 60% placement density; 2 left 30 % of the die empty).
 2. Data width: 16 bits (chosen for area) vs 32.
-3. Line coder + bit stuffing (USB/10BASE-T helpers): stretch, after core is hardened.
+3. Line coder + bit stuffing: implemented (§8.1), December 2026.
 4. IMEM: flops first; SRAM only if area forces it.
 5. Free die area: used for the 3rd engine. A USB/CAN helper (hardware destuffing and CRC
    append) is no longer planned.

@@ -1,0 +1,2 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/wiegand.vcd -P wiegand:d0=uo0:d1=uo1:bitwidth_ms=2 -A wiegand=state
+wiegand-1: 26 bits 10111101110110010011011101

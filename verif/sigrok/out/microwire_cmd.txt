@@ -1,0 +1,5 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/microwire_cmd.vcd -P microwire:cs=uo3:sk=uo1:si=uo2:so=ui3,eeprom93xx:addresssize=6:wordsize=16 -A eeprom93xx
+eeprom93xx-1: Read word
+eeprom93xx-1: Address: 0x0005
+eeprom93xx-1: Data: 0x5f77
+eeprom93xx-1: Not enough word bits

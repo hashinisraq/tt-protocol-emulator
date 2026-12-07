@@ -174,4 +174,8 @@ module pe_core #(
   wire _unused = &{1'b0, pin_oe[11:0], pin_val[4:0], h_addr[7:5],
                    dsel[127:123], dsel[106:69]};
 
+`ifdef FORMAL
+`include "fv_core_props.vh"
+`endif
+
 endmodule

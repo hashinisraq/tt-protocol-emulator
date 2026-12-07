@@ -134,6 +134,21 @@ def test_generic_load_any_program():
     assert uart_decode(bench.tx_samples, 32) == [0xA5]
 
 
+def test_examples_run():
+    """Every example in examples/ runs and its decoded output matches what it sent."""
+    import runpy
+    import contextlib
+    import io
+    ex = os.path.join(HERE, "..", "examples")
+    sys.path.insert(0, ex)
+    expect = {"01_uart_hello.py": "b'Hello'", "05_logic_analyzer.py": "b'chip sees itself'"}
+    for name, want in expect.items():
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            runpy.run_path(os.path.join(ex, name), run_name="__main__")
+        assert want in buf.getvalue(), (name, buf.getvalue())
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

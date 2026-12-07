@@ -1,0 +1,3 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/pwm.vcd -P pwm:data=uo0 -A pwm=duty-cycle
+pwm-1: 30.000000%
+pwm-1: 83.333333%

@@ -1,0 +1,10 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/ps2.vcd -P ps2:clk=ui4:data=ui3 -A ps2=word:parity-err
+ps2-1: Data: 1c
+ps2-1: Data: f8
+ps2-1: Parity error
+ps2-1: Data: 87
+ps2-1: Parity error
+ps2-1: Data: 4b
+ps2-1: Parity error
+ps2-1: Data: b0
+ps2-1: Parity error

@@ -1,0 +1,3 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/rc5.vcd -P ir_rc5:ir=ui3 -A ir_rc5=address:command
+ir_rc5-1: Address: 5 (Video cassette recorder 1)
+ir_rc5-1: Command: 53 (Play)

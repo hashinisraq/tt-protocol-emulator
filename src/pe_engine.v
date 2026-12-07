@@ -159,6 +159,7 @@ module pe_engine (
 
   wire [15:0] r0 = cfg[0], r1 = cfg[1], r2 = cfg[2], r3 = cfg[3], r4 = cfg[4];
   wire [15:0] r5 = cfg[5], r6 = cfg[6], r7 = cfg[7], r8 = cfg[8], r9 = cfg[9];
+  wire [15:0] r10 = cfg[10];
 
   wire [4:0] out_base    = r2[4:0];
   wire [4:0] out_count   = r2[9:5];
@@ -186,6 +187,11 @@ module pe_engine (
   wire [4:0]  crc_sh     = 5'd16 - crc_w;                   // 0..15
   wire [15:0] crc_poly_al = (crc_poly & crc_mask) << crc_sh;
   wire [15:0] crc_init_al = (crc_init & crc_mask) << crc_sh;
+  // line coder (LINECODE): 0 off, 1 NRZ, 2 NRZI (toggle on 0), 3 Manchester
+  wire [1:0] lc_mode     = r10[1:0];
+  wire [3:0] stuff_n     = r10[5:2];
+  wire       stuff_any   = r10[6];
+  wire       lc_diff     = r10[7];
 
   // ------------------------------------------------------------------
   // instruction memory (no reset: always loaded by host before use)
@@ -222,6 +228,8 @@ module pe_engine (
   reg [15:0] pend_strm;
   reg [4:0]  pend_nb;
   reg [24:0] acc;
+  reg        lc_lvl, lc_last, lc_stuff, lc_half, lc_h1;
+  reg [3:0]  lc_run;
   wire [15:0] crc_val = crc >> crc_sh;              // right-aligned CRC (software view)
   // CRC pipeline stage: absorb last clock's bits (off the execute critical path)
   wire [15:0] crc_base = pend_v ? crc_run(crc, pend_strm, pend_nb, crc_poly_al) : crc;
@@ -252,6 +260,9 @@ module pe_engine (
   reg [19:0] n_out_val, n_out_own, n_oe_val, n_oe_own;
   reg        tx_pop, rx_push;
   reg [15:0] rx_push_data;
+  reg        n_lc_lvl, n_lc_last, n_lc_stuff, n_lc_half, n_lc_h1;
+  reg [3:0]  n_lc_run;
+  reg        lc_act, lc_hold, lc_b, lc_s, lc_raw, lc_l, lc_emit_v;
 
   reg [2:0]  op;
   reg [4:0]  sd, dly, n, nbits;
@@ -282,6 +293,10 @@ module pe_engine (
     ed_valid = 1'b0; ed_dirs = 1'b0; ed_base = 5'd0; ed_cnt = 5'd0; ed_val = 16'h0;
     v = 16'h0; data = 16'h0; osr_src = osr; cnt_src = osr_cnt; m = 16'h0;
     will_push = 1'b0; dr = 40'h0;
+    n_lc_lvl = lc_lvl; n_lc_last = lc_last; n_lc_stuff = lc_stuff;
+    n_lc_half = lc_half; n_lc_h1 = lc_h1; n_lc_run = lc_run;
+    lc_act = 1'b0; lc_hold = 1'b0; lc_b = 1'b0; lc_s = 1'b0; lc_raw = 1'b0;
+    lc_l = 1'b0; lc_emit_v = 1'b0;
 
     op    = instr[15:13];
     sd    = instr[12:8];
@@ -320,8 +335,8 @@ module pe_engine (
             3'd3: take = (y == 16'h0);
             3'd4: take = (y != 16'h0);
             3'd5: take = (x != y);
-            3'd6: take = pins_in[jmp_idx];
-            3'd7: take = (osr_cnt < pull_t);
+            3'd6: take = (lc_mode != 2'd0) ? (pins_in[jmp_idx] == lc_lvl) : pins_in[jmp_idx];
+            3'd7: take = (osr_cnt < pull_t) || (lc_stuff && (lc_mode == 2'd1 || lc_mode == 2'd2));
           endcase
           if (args[7:5] == 3'd2) n_x = x - 16'h1;
           if (args[7:5] == 3'd4) n_y = y - 16'h1;
@@ -345,8 +360,24 @@ module pe_engine (
 
         // ---------------- IN ----------------
         3'd2: begin
+          lc_act  = (lc_mode != 2'd0) && (args[7:5] == 3'd0) && (n == 5'd1);
+          lc_s    = pins_rot[0];
+          lc_b    = (lc_mode == 2'd2) ? (lc_s == lc_lvl) : lc_s;
+          lc_hold = lc_act && ((lc_mode == 2'd3) ? !lc_half : lc_stuff);
           will_push = autopush && (sat16({1'b0, isr_cnt} + {1'b0, n}) >= push_t);
-          if (will_push && !rx_can_push) begin
+          if (lc_hold) begin
+            // Manchester first half / stuff bit: consume nothing (slip)
+            if (lc_mode == 2'd3) begin
+              n_lc_h1 = lc_s; n_lc_half = 1'b1; n_lc_lvl = lc_s;
+            end else begin
+              if (lc_b != (stuff_any ? ~lc_last : 1'b0)) begin          // stuff error
+                n_irq = 1'b1; n_isr = 16'h0; n_isr_cnt = 5'd0;
+                take = 1'b1; jaddr = wrap_bottom;
+              end
+              n_lc_lvl = lc_s; n_lc_stuff = 1'b0; n_lc_last = lc_b;
+              n_lc_run = stuff_any ? 4'd1 : 4'd0;
+            end
+          end else if (will_push && !rx_can_push) begin
             stall = 1'b1;
           end else begin
             case (args[7:5])
@@ -358,6 +389,18 @@ module pe_engine (
               3'd6: v = crc_val;
               default: v = 16'h0;
             endcase
+            if (lc_act) begin
+              v = {15'b0, lc_b};
+              if (lc_mode == 2'd3) begin
+                n_lc_half = 1'b0; n_lc_lvl = lc_s;
+              end else begin
+                n_lc_lvl = lc_s;
+                if (stuff_any) n_lc_run = (lc_b == lc_last) ? ((lc_run == 4'd15) ? 4'd15 : lc_run + 4'd1) : 4'd1;
+                else           n_lc_run = lc_b ? ((lc_run == 4'd15) ? 4'd15 : lc_run + 4'd1) : 4'd0;
+                n_lc_last = lc_b;
+                if (stuff_n != 4'd0 && n_lc_run >= stuff_n) n_lc_stuff = 1'b1;
+              end
+            end
             v = v & nmask(n);
             if (in_shr) n_isr = (isr >> n) | (v << (5'd16 - n));
             else        n_isr = (isr << n) | v;
@@ -369,19 +412,31 @@ module pe_engine (
               rx_push = 1'b1; rx_push_data = n_isr;
               n_isr = 16'h0; n_isr_cnt = 5'd0;
             end
+            if (lc_act && lc_mode == 2'd3 && lc_h1 == lc_s) begin
+              // Manchester code violation: drop the bit and the partial ISR
+              n_irq = 1'b1; n_isr = 16'h0; n_isr_cnt = 5'd0;
+              feed = 1'b0; rx_push = 1'b0;
+              take = 1'b1; jaddr = wrap_bottom;
+            end
           end
         end
 
         // ---------------- OUT ----------------
         3'd3: begin
-          if (autopull && osr_cnt >= pull_t) begin
+          lc_act = (lc_mode != 2'd0) && (args[7:5] == 3'd0) && (n == 5'd1);
+          if (lc_act && lc_mode != 2'd3 && lc_stuff) begin
+            // stuff bit: drive it, consume nothing (slip)
+            lc_hold = 1'b1; lc_emit_v = 1'b1;
+            lc_raw = stuff_any ? ~lc_last : 1'b0;
+            n_lc_stuff = 1'b0; n_lc_last = lc_raw; n_lc_run = stuff_any ? 4'd1 : 4'd0;
+          end else if (autopull && osr_cnt >= pull_t) begin
             if (!tx_nempty) begin
               stall = 1'b1;
             end else begin
               tx_pop = 1'b1; osr_src = tx_head; cnt_src = 5'd0;
             end
           end
-          if (!stall) begin
+          if (!stall && !lc_hold) begin
             m = nmask(n);
             if (out_shr) begin
               data  = osr_src & m;
@@ -396,7 +451,23 @@ module pe_engine (
             if (crc_on && !crc_snoop_in) begin
               feed = 1'b1; nbits = n;
             end
-            case (args[7:5])
+            if (lc_act) begin
+              lc_b = data[0]; lc_emit_v = 1'b1;
+              if (lc_mode == 2'd3 && !lc_half) begin
+                // Manchester first half: keep the (refilled) OSR, drive ~bit
+                lc_hold = 1'b1;
+                n_osr = osr_src; n_osr_cnt = cnt_src; feed = 1'b0;
+                lc_l = ~lc_b; n_lc_half = 1'b1;
+              end else if (lc_mode == 2'd3) begin
+                lc_l = lc_b; n_lc_half = 1'b0;
+              end else begin
+                lc_raw = lc_b;
+                if (stuff_any) n_lc_run = (lc_b == lc_last) ? ((lc_run == 4'd15) ? 4'd15 : lc_run + 4'd1) : 4'd1;
+                else           n_lc_run = lc_b ? ((lc_run == 4'd15) ? 4'd15 : lc_run + 4'd1) : 4'd0;
+                n_lc_last = lc_b;
+                if (stuff_n != 4'd0 && n_lc_run >= stuff_n) n_lc_stuff = 1'b1;
+              end
+            end else case (args[7:5])
               3'd0: begin ed_valid = 1'b1; ed_base = out_base; ed_cnt = out_count; ed_val = data; end
               3'd1: n_x = data;
               3'd2: n_y = data;
@@ -405,6 +476,14 @@ module pe_engine (
               3'd6: begin n_isr = data; n_isr_cnt = n; end
               default: ;
             endcase
+          end
+          if (lc_emit_v) begin
+            // line level: NRZ = raw bit, NRZI toggles on 0, Manchester = lc_l
+            if (lc_mode == 2'd1)      n_lc_lvl = lc_raw;
+            else if (lc_mode == 2'd2) n_lc_lvl = lc_raw ? lc_lvl : ~lc_lvl;
+            else                      n_lc_lvl = lc_l;
+            ed_valid = 1'b1; ed_base = out_base; ed_cnt = lc_diff ? 5'd2 : 5'd1;
+            ed_val = {14'b0, ~n_lc_lvl, n_lc_lvl};
           end
         end
 
@@ -479,6 +558,10 @@ module pe_engine (
             3'd3: n_crc_on = 1'b1;
             3'd4: n_crc_on = 1'b0;
             3'd5: n_irq = 1'b1;
+            3'd6: begin                                   // lc reset [level]
+              n_lc_lvl = args[0]; n_lc_run = 4'd0; n_lc_last = 1'b0;
+              n_lc_stuff = 1'b0; n_lc_half = 1'b0; n_lc_h1 = 1'b0;
+            end
             default: ;
           endcase
         end
@@ -490,6 +573,8 @@ module pe_engine (
         n_pc = pc; n_x = x; n_y = y; n_osr = osr; n_isr = isr; n_crc = crc_base;
         n_osr_cnt = osr_cnt; n_isr_cnt = isr_cnt;
         n_crc_on = crc_on; n_irq = irq;
+        n_lc_lvl = lc_lvl; n_lc_last = lc_last; n_lc_stuff = lc_stuff;
+        n_lc_half = lc_half; n_lc_h1 = lc_h1; n_lc_run = lc_run;
         tx_pop = 1'b0; rx_push = 1'b0;
         flag_we = 1'b0;
       end else begin
@@ -535,12 +620,16 @@ module pe_engine (
       osr <= 16'h0; osr_cnt <= 5'd16; isr <= 16'h0; isr_cnt <= 5'd0;
       delay <= 5'd0; acc <= 25'd0; crc <= 16'h0; crc_on <= 1'b0; irq <= 1'b0;
       pend_v <= 1'b0; pend_strm <= 16'h0; pend_nb <= 5'd0;
+      lc_lvl <= 1'b0; lc_last <= 1'b0; lc_stuff <= 1'b0; lc_half <= 1'b0;
+      lc_h1 <= 1'b0; lc_run <= 4'd0;
       tx_rd <= 2'd0; tx_cnt <= 3'd0; rx_rd <= 2'd0; rx_cnt <= 3'd0;
     end else begin
       pc <= n_pc; x <= n_x; y <= n_y;
       osr <= n_osr; osr_cnt <= n_osr_cnt; isr <= n_isr; isr_cnt <= n_isr_cnt;
       delay <= n_delay; crc <= n_crc; crc_on <= n_crc_on; irq <= n_irq;
       pend_v <= n_pend_v; pend_strm <= n_pend_strm; pend_nb <= n_pend_nb;
+      lc_lvl <= n_lc_lvl; lc_last <= n_lc_last; lc_stuff <= n_lc_stuff;
+      lc_half <= n_lc_half; lc_h1 <= n_lc_h1; lc_run <= n_lc_run;
       if (en) acc <= tick_now ? acc_add - div : acc_add;
 
       // TX FIFO: engine pops, host pushes
@@ -557,10 +646,14 @@ module pe_engine (
 
   // unused config bits / rotation bits (spare for future features)
   wire _unused = &{1'b0, r1[15:8], r2[15], r4[15:10], r5[15:10], r6[15:10],
-                   r9[15:7], r9[5], pins_rot[19:16]};
+                   r9[15:7], r9[5], r10[15:8], pins_rot[19:16]};
 
   // debug / lockstep observation port
   assign dbg = {5'h0, crc_val, rx_cnt, tx_cnt, crc_on, crc, delay, isr_cnt, osr_cnt,
                 isr, osr, y, x, pc};
+
+`ifdef FORMAL
+`include "fv_engine_props.vh"
+`endif
 
 endmodule

@@ -1,0 +1,3 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/usb_ls.vcd -P usb_signalling:dp=uo0:dm=uo1:signalling=low-speed,usb_packet -A usb_packet=packet
+usb_packet-1: DATA0 [ 01 FF FF 00 7E 3F ]
+usb_packet-1: ACK

@@ -1,0 +1,25 @@
+#!/bin/bash
+# Formal proofs with yosys + yosys-smtbmc + z3 (no SymbiYosys needed).
+#   verif/formal/run_formal.sh            all proofs
+# Each proof: bounded model check from reset (BMC) and k-induction (unbounded).
+set -u
+cd "$(dirname "$0")"
+SRC=${SRC:-../../src}
+OUT=${OUT:-build}
+mkdir -p $OUT
+fails=0
+prove () {   # name top depth files...
+  local name=$1 top=$2 depth=$3; shift 3
+  yosys -q -l $OUT/$name.yosys.log -p "read_verilog -formal -D FORMAL -I. $*; prep -top $top; \
+        async2sync; dffunmap; write_smt2 -wires $OUT/$name.smt2" || { echo "$name: yosys FAILED"; fails=$((fails+1)); return; }
+  if yosys-smtbmc -s z3 --presat -t $depth $OUT/$name.smt2 > $OUT/$name.bmc.log 2>&1 && \
+     yosys-smtbmc -s z3 --presat -i -t $depth $OUT/$name.smt2 > $OUT/$name.ind.log 2>&1; then
+    echo "PASS  $name (BMC $depth cycles + k-induction depth $depth: proved for all time)"
+  else
+    echo "FAIL  $name (see $OUT/$name.*.log)"; fails=$((fails+1))
+  fi
+}
+prove host_spi fv_host_spi 6 $SRC/pe_host_spi.v fv_host_spi.v
+[ -f fv_engine.v ] && prove engine fv_engine ${ENGINE_DEPTH:-3} $SRC/pe_engine.v fv_engine.v
+[ -f fv_core.v ]   && prove core   fv_core   2 $SRC/pe_core.v $SRC/pe_engine.v fv_core.v
+exit $fails

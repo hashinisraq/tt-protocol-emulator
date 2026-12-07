@@ -1,0 +1,13 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/lin.vcd -P uart:rx=uo0:baudrate=19200,lin -A lin=data:control
+lin-1: Break condition
+lin-1: Sync
+lin-1: ID: 10 Parity: 1 (ok)
+lin-1: Data: 0x55
+lin-1: Data: 0x93
+lin-1: Data: 0xE5
+lin-1: Checksum: 0xE0
+lin-1: Break condition
+lin-1: Sync
+lin-1: ID: 3C Parity: 0 (ok)
+lin-1: Data: 0x01
+lin-1: Data: 0x02

@@ -1,0 +1,23 @@
+# Pre-registered flexibility trial: candidate protocols (one per line, order is fixed).
+# None of these has a program in programs/ at the time this file was committed.
+# Changing this file after the draw invalidates the trial; see docs/flexibility_trial.md.
+HDMI-CEC (consumer electronics control, single wire, open drain)
+SDI-12 (environmental sensors, 1200 baud, 7E1, inverted, break + marking)
+Futaba S.BUS (RC receivers, 100 kbaud 8E2 inverted, 25-byte frames)
+Sony SIRC infrared (12-bit, 40 kHz carrier, pulse width coding)
+RC PPM (8 channels, pulse position, 22.5 ms frame)
+DCF77 time code generator (1 bit per second, 100 / 200 ms marks)
+SENT, SAE J2716 (single edge nibble transmission, sensor to ECU)
+UNI/O (Microchip single wire, Manchester, MAK / SAK handshake)
+TM1637 LED display driver (two wire, start / ack, LSB first)
+HX711 load cell ADC (24-bit read, gain select by extra pulses)
+DHT22 humidity sensor (host start pulse, 40-bit pulse width reply)
+ISO 7816-3 smart card T=0 (character frame with error signal and retransmit)
+IrDA SIR (UART with 3/16 bit pulses)
+SSI absolute encoder (clocked read with monoflop timeout)
+HD44780 LCD, 4-bit parallel mode (E strobe, two nibbles per byte)
+PDM output (1-bit audio, pulse density modulation from samples)
+Nordic Enhanced ShockBurst on-air framing to a bit stream (preamble, address, CRC-16)
+APA102 / DotStar LEDs (start frame, 32-bit LED frames, end frame)
+Maxim 1-Wire overdrive speed (8x faster slots, reset / presence)
+PMBus block write with PEC (SMBus block protocol, byte count, PEC)

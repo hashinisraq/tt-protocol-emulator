@@ -1,0 +1,7 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/dali.vcd -P dali:dali=uo0 -A dali=raw
+dali-1: Startbit: 1
+dali-1: Raw data: FF
+dali-1: Raw data: 90
+dali-1: Startbit: 1
+dali-1: Raw data: 01
+dali-1: Raw data: 05

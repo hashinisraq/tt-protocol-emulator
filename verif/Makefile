@@ -4,7 +4,7 @@
 #       make N=3          (engine count of the silicon build)
 SIM ?= icarus
 TOPLEVEL_LANG ?= verilog
-SRC_DIR = $(PWD)/../src
+SRC_DIR ?= $(PWD)/../src
 VERILOG_SOURCES = $(SRC_DIR)/pe_core.v $(SRC_DIR)/pe_engine.v
 TOPLEVEL = pe_core
 COCOTB_TOPLEVEL = pe_core

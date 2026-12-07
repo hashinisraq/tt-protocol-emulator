@@ -1,0 +1,6 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/uart_parity_even.vcd -P uart:tx=uo0:baudrate=3125000:parity=even:format=hex -A uart=tx-data:tx-warnings
+uart-1: 00
+uart-1: 01
+uart-1: 7F
+uart-1: A5
+uart-1: FF

@@ -1,0 +1,11 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/spi_mode3.vcd -P spi:clk=uo1:mosi=uo2:miso=ui3:cs=uo3:cpol=1:cpha=1 -A spi=mosi-data:miso-data
+spi-1: AA
+spi-1: 9F
+spi-1: C2
+spi-1: 00
+spi-1: 28
+spi-1: 00
+spi-1: 55
+spi-1: 03
+spi-1: 66
+spi-1: 10

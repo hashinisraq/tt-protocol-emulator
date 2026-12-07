@@ -29,6 +29,10 @@ from protocols import (shift_segments, shift_read_bits, swd_line_reset, swd_read
 from protocols import (crc8_smbus, i2c_pec_word, i2c_controller_gen, I2CTargetHost,  # noqa: E402
                        usb_crc16, usb_packet, usb_ls_decode, can_tx_words, can_decode,
                        can_stuff, can_frame_bits, CANNode)
+from protocols import (hdlc_frame, hdlc_decode_wave, hdlc_rx_frames,  # noqa: E402
+                       can_parse_destuffed, manchester_frame, manchester_find,
+                       manchester_decode_wave)
+import protocols as P  # noqa: E402
 from sim import (Chip, CFG_FIELDS, N_CFG_REGS, WR_IMEM, WR_CFG, WR_TXF,  # noqa: E402
                  RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG)
 
@@ -54,6 +58,16 @@ def prog(name):
         return assemble(fh.read())
 
 
+_TRACE = open(os.environ["COV_TRACE"], "a", buffering=1) if os.environ.get("COV_TRACE") else None
+
+
+def trace(rst_n, pins_lo, uio, op):
+    """Optional stimulus trace (COV_TRACE=file) replayed by verif/coverage for RTL coverage."""
+    if _TRACE:
+        hv, cmd, eng, addr, data = (0, 0, 0, 0, 0) if op is None else (1,) + tuple(op)
+        _TRACE.write("%d %d %d %d %d %d %d %d\n" % (rst_n, pins_lo, uio, hv, cmd, eng, addr, data))
+
+
 class Lockstep:
     def __init__(self, dut):
         self.dut = dut
@@ -72,6 +86,7 @@ class Lockstep:
             sig.value = 0
         d.rst_n.value = 0
         for _ in range(3):
+            trace(0, 0, 0, None)
             await RisingEdge(d.clk)
         await FallingEdge(d.clk)
         d.rst_n.value = 1
@@ -90,6 +105,7 @@ class Lockstep:
             cmd, eng, addr, data = op
             d.h_valid.value, d.h_cmd.value, d.h_eng.value = 1, cmd, eng
             d.h_addr.value, d.h_data.value = addr, data
+        trace(1, pins_lo, uio, op)
         await Timer(1, "ns")
         rtl_rd = int(d.h_rdata.value) if op is not None and op[0] in READS else None
 
@@ -798,6 +814,262 @@ async def test_can(dut):
         dut._log.info(f"CAN {name}: ok ({res}), {ls.ncycles} cycles lockstep")
 
 
+# ============================== line coder (LINECODE) ==============================
+async def ls_loop(ls, feeds, cycles, rx_engines=(1,)):
+    """uo[0] looped back to ui[3] (engine pin 0). feeds: {eng: [(cycle, word)]}."""
+    pend = {e: list(ws) for e, ws in feeds.items()}
+    rx = {e: [] for e in rx_engines}
+    levels = []
+    for cyc in range(cycles):
+        uo = ls.last[0]
+        levels.append(uo)
+        op = None
+        for e, ws in pend.items():
+            if ws and ws[0][0] <= cyc and len(ls.model.eng[e].txf) < 4:
+                op = (WR_TXF, e, 0, ws.pop(0)[1])
+                break
+        if op is None:
+            for e in rx_engines:
+                if ls.model.eng[e].rxf:
+                    op = (RD_RXF, e, 0, 0)
+                    break
+        _, rd = await ls.cycle(op, uo & 1, 0)
+        if op and op[0] == RD_RXF:
+            rx[op[1]].append(rd)
+    return levels, rx
+
+
+@cocotb.test()
+async def test_linecode_usb_hdlc_manchester(dut):
+    ls = Lockstep(dut)
+    # USB low speed: hardware NRZI + bit stuffing (TX) and NRZI decode + destuffing (RX)
+    await ls.reset()
+    await ls.load(0, prog("usb_ls_tx_lc.asm"), clkdiv_int=2, clkdiv_frac=128, out_base=5,
+                  set_base=5, set_count=2, out_shr=1, autopull=1, pull_thresh=8, linecode=2,
+                  stuff_n=6, lc_diff=1)
+    await ls.load(1, prog("usb_ls_rx.asm"), clkdiv_int=2, clkdiv_frac=128, in_base=0,
+                  in_shr=1, autopush=1, push_thresh=8, linecode=2, stuff_n=6)
+    await ls.ctrl(0b0011, 0b0011)
+    pkt = usb_packet(0x3, [0x01, 0xFF, 0xFF, 0x7E, 0x3F])
+    levels, rx = await ls_loop(ls, {0: [(0, b) for b in pkt]}, 2600)
+    got = usb_ls_decode([(v & 1, (v >> 1) & 1) for v in levels[10:]], cpb=20)
+    assert [p for p, _ in got] == [pkt[1:]], got
+    assert rx[1][0] == 0xFFFF and [w >> 8 for w in rx[1][1:-1]] == pkt and rx[1][-1] == 0xFFFF
+    dut._log.info("line coder: USB LS TX (NRZI + stuffing) and RX (decode + destuff) ok")
+
+    # HDLC: zero insertion / deletion, flags, two frames
+    await ls.reset()
+    await ls.load(0, prog("hdlc_tx.asm"), clkdiv_int=2, out_base=5, set_base=5, set_count=1,
+                  out_shr=1, autopull=1, pull_thresh=8, linecode=1, stuff_n=5)
+    await ls.load(1, prog("hdlc_rx.asm"), clkdiv_int=2, in_base=0, in_shr=1, autopush=1,
+                  push_thresh=8, linecode=1, stuff_n=5)
+    await ls.ctrl(0b0011, 0b0011)
+    f1, f2 = hdlc_frame([0xFF, 0x03, 0x7E, 0xFF, 0x7D]), hdlc_frame([0x01, 0xF8])
+    levels, rx = await ls_loop(ls, {0: [(0, b) for b in f1] + [(1500, b) for b in f2]}, 3000)
+    assert hdlc_decode_wave([v & 1 for v in levels], 16) == [f1, f2]
+    assert hdlc_rx_frames(rx[1]) == [f1, f2], rx[1]
+    dut._log.info("line coder: HDLC TX/RX (zero insertion, flags) ok")
+
+    # Manchester at f_clk / 4 (2 clocks per half bit)
+    await ls.reset()
+    await ls.load(0, prog("manchester_tx_lc.asm"), out_base=5, out_shr=1, autopull=1,
+                  pull_thresh=8, linecode=3)
+    await ls.ctrl(0b0001, 0b0001)
+    payload = [0xA7, 0x00, 0xFF, 0x3C]
+    levels, _ = await ls_loop(ls, {0: [(0, b) for b in manchester_frame(payload)]}, 600,
+                              rx_engines=())
+    bits = manchester_decode_wave([v & 1 for v in levels], 2)
+    assert manchester_find(bits, nbytes=len(payload)) == payload
+    dut._log.info(f"line coder: Manchester TX ok, {ls.ncycles} cycles lockstep")
+
+
+@cocotb.test()
+async def test_linecode_can_destuff(dut):
+    from collections import deque
+    ls = Lockstep(dut)
+    await ls.reset()
+    await ls.load(0, prog("can_tx.asm"), clkdiv_int=6, out_base=5, out_count=1, set_base=5,
+                  set_count=1, jmp_pin=0, out_shr=1, autopull=1, pull_thresh=16)
+    await ls.load(1, prog("can_rx_lc.asm"), clkdiv_int=6, in_base=0, in_shr=1, autopush=1,
+                  push_thresh=8, linecode=1, stuff_n=5, stuff_any=1)
+    await ls.ctrl(0b0011, 0b0011)
+    node = CANNode(60, ack=True, bus_at_start=0)
+    words, _ = can_tx_words(0x0F0, [0x00, 0x00, 0xFF, 0xFF, 0x55])
+    pending, rx, delay, outs = list(words), [], deque([1] * 3), (0, 0, 0)
+    for _ in range(9000):
+        bus = (outs[0] & 1) & node.drive
+        node.step(bus)
+        delay.append(bus)
+        rxd = delay.popleft()
+        op = None
+        if pending and len(ls.model.eng[0].txf) < 4:
+            op = (WR_TXF, 0, 0, pending.pop(0))
+        elif ls.model.eng[1].rxf:
+            op = (RD_RXF, 1, 0, 0)
+        elif ls.model.eng[0].rxf:
+            op = (RD_RXF, 0, 0, 0)
+        outs, rd = await ls.cycle(op, rxd, 0)
+        if op and op[0] == RD_RXF and op[1] == 1:
+            rx.append(rd)
+    body = rx[1:rx.index(0xFFFF, 1)]
+    bits = [(w >> (8 + k)) & 1 for w in body for k in range(8)]
+    assert can_parse_destuffed(bits) == (0x0F0, [0x00, 0x00, 0xFF, 0xFF, 0x55], True)
+    dut._log.info(f"line coder: CAN RX destuffing ok, {ls.ncycles} cycles lockstep")
+
+
+@cocotb.test()
+async def test_fifo_edge_cases(dut):
+    """PUSH / PULL at the FIFO limits: block stalls, noblock drops (RX) or copies X (TX),
+    iffull / ifempty, autopush stall; RTL and model compared every cycle."""
+    ls = Lockstep(dut)
+    progs = [
+        "set x, 7\nloop:\nmov isr, x\npush block\njmp x--, loop",          # fills RX, stalls
+        "set x, 3\nloop:\nmov isr, x\npush noblock\njmp x--, loop\njmp loop",  # drops when full
+        "set x, 21\nloop:\npull noblock\nmov y, osr\nmov isr, y\npush noblock\njmp loop",
+        "set x, 9\nloop:\npull ifempty block\nout y, 4\nin y, 4\npush iffull block\njmp loop",
+        "loop:\nin x, 4\njmp loop",                                         # autopush stall
+    ]
+    for i, src in enumerate(progs):
+        await ls.reset()
+        await ls.load(0, assemble(src), push_thresh=8, pull_thresh=8, autopush=int(i == 4))
+        await ls.ctrl(0b0001, 0b0001)
+        for c in range(400):
+            op = None
+            if c in (60, 61, 200) or (c > 300 and c % 7 == 0):
+                op = (RD_RXF, 0, 0, 0)                      # pop only now and then: FIFO full
+            elif c in (100, 101, 102, 103, 104, 250):
+                op = (WR_TXF, 0, 0, 0x1234 + c)
+            elif c % 50 == 3:
+                op = (RD_STATUS, 0, 0, 0)
+            await ls.cycle(op)
+    dut._log.info(f"FIFO edge cases ok, {ls.ncycles} cycles lockstep")
+
+
+# ============================== Phase 3 protocols ==============================
+async def ls_run(ls, eng, feed, cycles, dev=None, rx_eng=None):
+    """feed: [(cycle, word)] into engine eng; dev(outs) -> (pins_lo, uio) per cycle."""
+    feed, levels, rx = list(feed), [], []
+    for cyc in range(cycles):
+        outs = ls.last
+        pins_lo, uio = dev(outs) if dev else (0, 0)
+        op = None
+        if feed and feed[0][0] <= cyc and len(ls.model.eng[eng].txf) < 4:
+            op = (WR_TXF, eng, 0, feed.pop(0)[1])
+        elif rx_eng is not None and ls.model.eng[rx_eng].rxf:
+            op = (RD_RXF, rx_eng, 0, 0)
+        (uo, _, _), rd = await ls.cycle(op, pins_lo, uio)
+        levels.append(uo)
+        if op and op[0] == RD_RXF:
+            rx.append(rd)
+    return levels, rx
+
+
+def lv_bit(levels, k):
+    return [(v >> k) & 1 for v in levels]
+
+
+@cocotb.test()
+async def test_phase3_protocols(dut):
+    """DMX512, LIN, Modbus RTU (CRC appended by the engine), Wiegand, DALI, I2S, PWM,
+    DShot, Microwire 93C46, quadrature, RC-5: lockstep plus the reference decoders."""
+    ls = Lockstep(dut)
+    one = dict(out_count=1, set_count=1)
+
+    async def setup(name, eng=0, **cfg):
+        await ls.reset()
+        await ls.load(eng, prog(name), **cfg)
+        await ls.ctrl(1 << eng, 1 << eng)
+
+    await setup("dmx512_tx.asm", clkdiv_int=1, out_base=5, set_base=5, out_shr=1, **one)
+    lv, _ = await ls_run(ls, 0, [(0, b) for b in [0, 10, 255, 0x55]], 900)
+    assert P.dmx_decode(lv_bit(lv, 0), 4) == [[0, 10, 255, 0x55]]
+
+    await setup("lin_master.asm", clkdiv_int=1, out_base=5, set_base=5, out_shr=1, **one)
+    w, f = P.lin_words(0x10, [0x55, 0x93, 0xE5])
+    lv, _ = await ls_run(ls, 0, [(0, x) for x in w], 1100)
+    assert P.lin_decode(lv_bit(lv, 0), 8) == [f]
+
+    await setup("modbus_rtu_tx.asm", clkdiv_int=1, out_base=5, set_base=5, out_shr=1,
+                crc_poly=0x8005, crc_init=0xFFFF, crc_width=16, **one)
+    fr = [0x01, 0x03, 0x00, 0x00, 0x00, 0x0A]
+    lv, _ = await ls_run(ls, 0, [(0, b) for b in fr], 1300)
+    assert [b for b, _ in P.uart_frames(lv_bit(lv, 0), 8, stop=2)] == fr + [0xC5, 0xCD]
+
+    await setup("wiegand_tx.asm", clkdiv_int=1, set_base=5, set_count=2, autopull=1,
+                pull_thresh=16)
+    bits = P.wiegand26(123, 45678)
+    lv, _ = await ls_run(ls, 0, [(0, x) for x in P.wiegand_words(bits)], 26 * 210 + 100)
+    assert P.wiegand26_check(P.wiegand_decode(lv_bit(lv, 0), lv_bit(lv, 1))) == (123, 45678)
+
+    await setup("dali_tx.asm", clkdiv_int=1, out_base=5, set_base=5, linecode=3, **one)
+    lv, _ = await ls_run(ls, 0, [(0, 0xFF90), (0, 0x0105)], 1000)
+    assert P.dali_decode(lv_bit(lv, 0), 8) == [0xFF90, 0x0105]
+
+    await setup("i2s_tx.asm", out_base=5, out_count=1, side_base=6, autopull=1, pull_thresh=16)
+    smp = [0x1234, 0xABCD, 0x8001, 0x7FFE]
+    lv, _ = await ls_run(ls, 0, [(0, x) for x in [0] + smp + [0, 0]], 300)
+    got = P.i2s_decode(lv_bit(lv, 1), lv_bit(lv, 2), lv_bit(lv, 0))
+    assert got[:4] == [("L" if i % 2 == 0 else "R", x) for i, x in enumerate(smp)], got
+
+    await setup("pwm.asm", set_base=5, set_count=1)
+    lv, _ = await ls_run(ls, 0, [(0, x) for x in (28, 64, 98, 14)], 300)
+    runs, cur, n = [], 0, 0
+    for v in lv_bit(lv, 0):
+        if v == cur:
+            n += 1
+        else:
+            runs.append((cur, n))
+            cur, n = v, 1
+    assert [n for v, n in runs if v == 1][:2] == [30, 100], runs
+
+    await setup("dshot.asm", set_base=5, set_count=1, autopull=1, pull_thresh=16)
+    frames = [P.dshot_frame(1046), P.dshot_frame(48, 1)]
+    lv, _ = await ls_run(ls, 0, [(0, frames[0]), (300, frames[1])], 700)
+    assert P.dshot_decode(lv_bit(lv, 0), 1) == frames
+
+    await setup("microwire.asm", clkdiv_int=2, side_base=6, out_base=7, out_count=1, in_base=0,
+                set_base=8, set_count=1)
+    ee = P.EEPROM93C46()
+    ee.mem[9] = 0x1D2E
+    rd, cmdlen = P.microwire_cmd(0b10, 9)
+    words = [(b << 8) | (1 if i == len(rd) - 1 else 0) for i, b in enumerate(rd)]
+
+    def eeprom(outs):
+        uo = outs[0]
+        ee.step((uo >> 3) & 1, (uo >> 1) & 1, (uo >> 2) & 1)
+        return ee.so, 0
+    _, rx = await ls_run(ls, 0, [(0, x) for x in words], 600, dev=eeprom, rx_eng=0)
+    rbits = [((b & 0xFF) >> (7 - k)) & 1 for b in rx for k in range(8)]
+    assert sum(rbits[cmdlen + 1 + k] << (15 - k) for k in range(16)) == 0x1D2E
+
+    await setup("quadrature.asm", in_base=0)
+    steps = [1] * 6 + [-1] * 3 + [1, 1]
+    wave = P.quad_wave(steps, hold=14)
+    it = iter(wave)
+
+    def enc(outs):
+        a, b = next(it, wave[-1])
+        return a | (b << 1), 0
+    _, rx = await ls_run(ls, 0, [], len(wave) + 40, dev=enc, rx_eng=0)
+    assert P.quad_count([x & 3 for x in rx]) == sum(steps)
+    dut._log.info(f"phase 3 protocols ok, {ls.ncycles} cycles lockstep")
+
+
+def rand_word(rng, lc_heavy):
+    """Random instruction; with lc_heavy, often a line-coded OUT/IN pins, 1 or lc reset."""
+    w = rng.getrandbits(16)
+    if lc_heavy:
+        r = rng.random()
+        sd = w & 0x1F00
+        if r < 0.25:
+            return (3 << 13) | sd | 0x01            # out pins, 1
+        if r < 0.50:
+            return (2 << 13) | sd | 0x01            # in pins, 1
+        if r < 0.55:
+            return (7 << 13) | sd | (6 << 5) | rng.getrandbits(1)   # lc reset 0|1
+    return w
+
+
 @cocotb.test()
 async def test_random_lockstep(dut):
     """Random programs + random config + random pins + random host traffic on all
@@ -808,8 +1080,9 @@ async def test_random_lockstep(dut):
     for seed in range(seeds):
         rng = random.Random(seed)
         await ls.reset()
+        lc_heavy = seed % 2 == 1                 # odd seeds: exercise the line coder
         for e in range(N):
-            words = [rng.getrandbits(16) for _ in range(32)]
+            words = [rand_word(rng, lc_heavy) for _ in range(32)]
             for i, w in enumerate(words):
                 await ls.cycle((WR_IMEM, e, i, w))
             for r in range(N_CFG_REGS):
@@ -826,7 +1099,7 @@ async def test_random_lockstep(dut):
                 uio = rng.getrandbits(8)
             op = None
             r = rng.random()
-            e = rng.randrange(N)
+            e = rng.randrange(N) if rng.random() < 0.95 else rng.randrange(N, 16)  # 5 %: no such engine
             if r < 0.20:
                 op = (WR_TXF, e, 0, rng.getrandbits(16))
             elif r < 0.35:
@@ -842,7 +1115,7 @@ async def test_random_lockstep(dut):
                 op = (WR_IMEM, e, rng.randrange(32), rng.getrandbits(16))
             elif r < 0.445:
                 op = (CTRL, 0, 0, (rng.getrandbits(N) << 4) | rng.getrandbits(N))
-            elif r < 0.47 and not ls.model.eng[e].enabled:
+            elif r < 0.47 and (e >= N or not ls.model.eng[e].enabled):
                 op = (STEP, e, 0, 0) if rng.random() < 0.5 else (EXEC, e, 0, rng.getrandbits(16))
             await ls.cycle(op, pins_lo, uio)
         dut._log.info(f"seed {seed}: {cycles} cycles ok")

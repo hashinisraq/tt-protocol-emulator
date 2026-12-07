@@ -1,0 +1,9 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/i2s.vcd -P i2s:sck=uo1:ws=uo2:sd=uo0 -A i2s=left:right
+i2s-1: Left channel: 00001234
+i2s-1: Right channel: 0000abcd
+i2s-1: Left channel: 00008001
+i2s-1: Right channel: 00007ffe
+i2s-1: Left channel: 00000f0f
+i2s-1: Right channel: 0000f0f0
+i2s-1: Left channel: 00000000
+i2s-1: Right channel: 00000000

@@ -1,0 +1,7 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/modbus.vcd -P uart:tx=uo0:baudrate=19200:stop_bits=2.0,modbus:cschannel=TX -A modbus=cs-server-id:cs-function:cs-crc:cs-error
+modbus-1: Slave ID: 1
+modbus-1: Function 3: Read Holding Registers
+modbus-1: CRC correct
+modbus-1: Slave ID: 17
+modbus-1: Function 6: Write Single Register
+modbus-1: CRC correct

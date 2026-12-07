@@ -1,0 +1,11 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/swd.vcd -P swd:swclk=uo1:swdio=uio1 -A swd=ack:data
+swd-1: OK
+swd-1: 0x2ba01477
+swd-1: OK
+swd-1: 0x50000000
+swd-1: OK
+swd-1: 0xf0000000
+swd-1: OK
+swd-1: 0x20000000
+swd-1: OK
+swd-1: 0x20000000

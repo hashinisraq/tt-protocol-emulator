@@ -24,7 +24,7 @@ MOV_DST = {"pins": 0, "x": 1, "y": 2, "pindirs": 3, "crc": 4, "pc": 5, "isr": 6,
 MOV_SRC = {"pins": 0, "x": 1, "y": 2, "null": 3, "status": 4, "isr": 5, "osr": 6, "crc": 7}
 SET_DST = {"pins": 0, "x": 1, "y": 2, "pindirs": 4}
 SYS_SUB = {("flag", "set"): 0, ("flag", "clr"): 1, ("crc", "reset"): 2,
-           ("crc", "on"): 3, ("crc", "off"): 4, ("irq",): 5}
+           ("crc", "on"): 3, ("crc", "off"): 4, ("irq",): 5, ("lc", "reset"): 6}
 
 IMEM_DEPTH = 32
 
@@ -147,8 +147,8 @@ def _encode_body(text, labels, ln):
         v = _range(_num(a[1], ln), 0, 31, "set value", ln)
         return OP_SET, (dst << 5) | v
 
-    if mn in ("flag", "crc", "irq"):
-        key = tuple(toks[:2]) if mn in ("flag", "crc") else ("irq",)
+    if mn in ("flag", "crc", "irq", "lc"):
+        key = tuple(toks[:2]) if mn in ("flag", "crc", "lc") else ("irq",)
         if key not in SYS_SUB:
             raise AsmError(f"line {ln}: bad system instruction '{text}'")
         idx = 0
@@ -156,6 +156,10 @@ def _encode_body(text, labels, ln):
             if len(toks) != 3:
                 raise AsmError(f"line {ln}: flag set|clr <0..7>")
             idx = _range(_num(toks[2], ln), 0, 7, "flag index", ln)
+        if mn == "lc":                       # lc reset [line level 0|1]
+            if len(toks) > 3:
+                raise AsmError(f"line {ln}: lc reset [0|1]")
+            idx = _range(_num(toks[2], ln), 0, 1, "line level", ln) if len(toks) == 3 else 0
         return OP_SYS, (SYS_SUB[key] << 5) | idx
 
     raise AsmError(f"line {ln}: unknown instruction '{mn}'")

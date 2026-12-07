@@ -1,0 +1,882 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Protocol Emulator Playground</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --text:#e6e9ef; --muted:#8b93a7;
+          --accent:#5ec4ff; --hi:#7ee787; --oe:#f0b35a; --err:#ff7b72; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f6f7f9; --panel:#ffffff; --line:#d9dde5; --text:#1b1f27; --muted:#5d6577;
+            --accent:#0b6bcb; --hi:#1a7f37; --oe:#b35900; --err:#cf222e; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui, sans-serif; }
+  header { padding:18px 22px 6px; }
+  header h1 { margin:0; font-size:20px; font-weight:600; }
+  header p { margin:4px 0 0; color:var(--muted); max-width:900px; }
+  main { display:grid; grid-template-columns:minmax(320px, 430px) 1fr; gap:14px; padding:14px 22px 22px; }
+  @media (max-width:900px) { main { grid-template-columns:1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  label { display:block; color:var(--muted); font-size:12px; margin:10px 0 4px; }
+  select, input, textarea, button { font:inherit; color:var(--text); background:var(--bg);
+          border:1px solid var(--line); border-radius:6px; padding:6px 8px; width:100%; }
+  textarea { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12.5px; resize:vertical; }
+  #src { height:300px; } #cfg { height:96px; }
+  .row { display:flex; gap:8px; align-items:center; } .row > * { flex:1; }
+  .row label.inline { display:flex; gap:6px; align-items:center; margin:0; color:var(--text); font-size:13px; }
+  .row label.inline input { width:auto; }
+  button { background:var(--accent); color:#0b0d12; border:none; font-weight:600; cursor:pointer; padding:9px; }
+  button.secondary { background:transparent; color:var(--text); border:1px solid var(--line); }
+  #note { color:var(--muted); font-size:13px; margin:8px 0 0; }
+  #msg { margin-top:8px; font-size:13px; white-space:pre-wrap; } #msg.err { color:var(--err); }
+  #wave { width:100%; display:block; background:var(--bg); border-radius:6px; }
+  .stats { display:flex; flex-wrap:wrap; gap:18px; color:var(--muted); font-size:12.5px; margin:8px 2px; }
+  .stats b { color:var(--text); font-weight:600; }
+  pre { margin:0; font:12px/1.45 ui-monospace, Menlo, monospace; color:var(--muted); white-space:pre-wrap; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:12px; }
+  @media (max-width:700px) { .grid2 { grid-template-columns:1fr; } }
+  h2 { font-size:13px; margin:0 0 6px; color:var(--muted); font-weight:600; text-transform:none; }
+  .zoom { display:flex; gap:8px; align-items:center; color:var(--muted); font-size:12.5px; }
+  .zoom input { width:180px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Protocol Emulator Playground</h1>
+  <p>Write a protocol as a program, run it on the cycle-exact model of the chip, and see the
+  pins. The simulator here is a JavaScript port of the golden model that the RTL is checked
+  against every clock (cross-checked clock by clock against it). Pick an example or write a
+  protocol nobody planned for.</p>
+</header>
+<main>
+  <section class="panel">
+    <label for="preset">Example</label>
+    <select id="preset"></select>
+    <div id="note"></div>
+    <label for="src">Program (engine 0, up to 32 instructions)</label>
+    <textarea id="src" spellcheck="false"></textarea>
+    <label for="cfg">Config (JSON: clkdiv_int, out_base, set_base, side_base, in_base, linecode, ... ; pin 5 = uo0)</label>
+    <textarea id="cfg" spellcheck="false"></textarea>
+    <label for="tx">TX FIFO words (comma separated, hex or decimal; fed as space frees up)</label>
+    <input id="tx">
+    <div class="row" style="margin-top:10px">
+      <div><label for="cycles" style="margin-top:0">Clock cycles</label><input id="cycles" type="number" min="10" max="200000"></div>
+      <label class="inline"><input id="loop" type="checkbox"> loop uo0 to ui3</label>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button id="run">Run</button>
+      <button id="share" class="secondary">Copy program</button>
+    </div>
+    <div id="msg"></div>
+  </section>
+  <section class="panel">
+    <div class="zoom"><span>Zoom</span><input id="zoom" type="range" min="1" max="12" value="4"><span id="zl"></span></div>
+    <canvas id="wave" height="300"></canvas>
+    <div class="stats" id="stats"></div>
+    <div class="grid2">
+      <div><h2>RX FIFO words (read by the host)</h2><pre id="rx">-</pre></div>
+      <div><h2>Assembled program</h2><pre id="lst">-</pre></div>
+    </div>
+  </section>
+</main>
+<script>
+// SPDX-FileCopyrightText: © 2026 Hashin Israq
+// SPDX-License-Identifier: Apache-2.0
+//
+// JavaScript port of the assembler (model/asm.py) and of the cycle-accurate model
+// (model/sim.py) for the web playground. Cross-checked against the Python model clock by
+// clock by playground/crosscheck.py. Works in a browser (window.ProtoEmu) and in Node.
+(function (root) {
+  "use strict";
+  const MASK16 = 0xFFFF, NPINS = 20, FIFO_DEPTH = 4, IMEM_DEPTH = 32;
+
+  // ------------------------------------------------------------------ assembler
+  const JMP_COND = { "": 0, "!x": 1, "x--": 2, "!y": 3, "y--": 4, "x!=y": 5, "pin": 6, "!osre": 7 };
+  const WAIT_SRC = { pin: 0, gpio: 1, flag: 2 };
+  const IN_SRC = { pins: 0, x: 1, y: 2, null: 3, isr: 4, osr: 5, crc: 6 };
+  const OUT_DST = { pins: 0, x: 1, y: 2, null: 3, pindirs: 4, pc: 5, isr: 6 };
+  const MOV_DST = { pins: 0, x: 1, y: 2, pindirs: 3, crc: 4, pc: 5, isr: 6, osr: 7 };
+  const MOV_SRC = { pins: 0, x: 1, y: 2, null: 3, status: 4, isr: 5, osr: 6, crc: 7 };
+  const SET_DST = { pins: 0, x: 1, y: 2, pindirs: 4 };
+  const SYS_SUB = { "flag set": 0, "flag clr": 1, "crc reset": 2, "crc on": 3, "crc off": 4,
+                    "irq": 5, "lc reset": 6 };
+
+  class AsmError extends Error {}
+  const has = (t, k) => Object.prototype.hasOwnProperty.call(t, k);
+  function lookup(t, k, what, ln) {
+    if (!has(t, k)) throw new AsmError(`line ${ln}: unknown ${what} '${k}' (valid: ${Object.keys(t).filter(x => x).join(", ")})`);
+    return t[k];
+  }
+  function num(tok, ln, labels) {
+    tok = tok.trim();
+    if (labels && has(labels, tok)) return labels[tok];
+    if (/^[+-]?(0x[0-9a-f]+|0b[01]+|0o[0-7]+|[1-9][0-9]*|0)$/.test(tok)) {
+      const neg = tok[0] === "-"; const t = tok.replace(/^[+-]/, "");
+      let v = t.startsWith("0x") ? parseInt(t.slice(2), 16) : t.startsWith("0b") ? parseInt(t.slice(2), 2)
+            : t.startsWith("0o") ? parseInt(t.slice(2), 8) : parseInt(t, 10);
+      return neg ? -v : v;
+    }
+    throw new AsmError(`line ${ln}: bad number or unknown label '${tok}'`);
+  }
+  function range(v, lo, hi, what, ln) {
+    if (v < lo || v > hi) throw new AsmError(`line ${ln}: ${what} ${v} out of range ${lo}..${hi}`);
+    return v;
+  }
+  function encodeSd(delay, side, sc, sopt, ln) {
+    const dbits = 5 - sc - sopt;
+    range(delay, 0, (1 << dbits) - 1, "delay", ln);
+    if (side !== null && sc === 0) throw new AsmError(`line ${ln}: 'side' used but .side_set is 0`);
+    if (sc && !sopt && side === null) throw new AsmError(`line ${ln}: side-set is mandatory (use '.side_set ${sc} opt' to make it optional)`);
+    let sd = delay;
+    if (sc && side !== null) {
+      range(side, 0, (1 << sc) - 1, "side value", ln);
+      sd |= side << dbits;
+      if (sopt) sd |= 1 << 4;
+    }
+    return sd;
+  }
+  function encodeBody(text, labels, ln) {
+    const toks = text.replace(/,/g, " ").split(/\s+/).filter(x => x);
+    const mn = toks[0], a = toks.slice(1);
+    if (mn === "nop") return [5, (MOV_DST.y << 5) | MOV_SRC.y];
+    if (mn === "jmp") {
+      let cond, tgt;
+      if (a.length === 1) { cond = ""; tgt = a[0]; } else if (a.length === 2) { [cond, tgt] = a; }
+      else throw new AsmError(`line ${ln}: jmp [cond,] target`);
+      const c = lookup(JMP_COND, cond, "jmp condition", ln);
+      return [0, (c << 5) | range(num(tgt, ln, labels), 0, IMEM_DEPTH - 1, "jmp target", ln)];
+    }
+    if (mn === "wait") {
+      if (a.length !== 3) throw new AsmError(`line ${ln}: wait <pol> <pin|gpio|flag> <n>`);
+      const pol = range(num(a[0], ln), 0, 1, "wait polarity", ln);
+      const src = lookup(WAIT_SRC, a[1], "wait source", ln);
+      const idx = range(num(a[2], ln), 0, src === 2 ? 7 : 31, "wait index", ln);
+      return [1, (pol << 7) | (src << 5) | idx];
+    }
+    if (mn === "in" || mn === "out") {
+      if (a.length !== 2) throw new AsmError(`line ${ln}: ${mn} <operand>, <count>`);
+      const s = lookup(mn === "in" ? IN_SRC : OUT_DST, a[0], `${mn} operand`, ln);
+      let n = range(num(a[1], ln), 1, 16, "bit count", ln) & 0x1F;
+      if (n === 16) n = 0;
+      return [mn === "in" ? 2 : 3, (s << 5) | n];
+    }
+    if (mn === "push" || mn === "pull") {
+      const kw = mn === "push" ? "iffull" : "ifempty";
+      for (const t of a) if (![kw, "block", "noblock"].includes(t)) throw new AsmError(`line ${ln}: bad ${mn} option '${t}'`);
+      return [4, ((mn === "pull" ? 1 : 0) << 7) | ((a.includes(kw) ? 1 : 0) << 6) | ((a.includes("noblock") ? 0 : 1) << 5)];
+    }
+    if (mn === "mov") {
+      if (a.length !== 2) throw new AsmError(`line ${ln}: mov <dst>, [~|::]<src>`);
+      const dst = lookup(MOV_DST, a[0], "mov destination", ln);
+      let s = a[1], op = 0;
+      if (s.startsWith("::")) { op = 2; s = s.slice(2); } else if (s[0] === "~" || s[0] === "!") { op = 1; s = s.slice(1); }
+      return [5, (dst << 5) | (op << 3) | lookup(MOV_SRC, s, "mov source", ln)];
+    }
+    if (mn === "set") {
+      if (a.length !== 2) throw new AsmError(`line ${ln}: set <dst>, <0..31>`);
+      return [6, (lookup(SET_DST, a[0], "set destination", ln) << 5) | range(num(a[1], ln), 0, 31, "set value", ln)];
+    }
+    if (["flag", "crc", "irq", "lc"].includes(mn)) {
+      const key = mn === "irq" ? "irq" : toks.slice(0, 2).join(" ");
+      if (!has(SYS_SUB, key)) throw new AsmError(`line ${ln}: bad system instruction '${text}'`);
+      let idx = 0;
+      if (mn === "flag") {
+        if (toks.length !== 3) throw new AsmError(`line ${ln}: flag set|clr <0..7>`);
+        idx = range(num(toks[2], ln), 0, 7, "flag index", ln);
+      }
+      if (mn === "lc") {
+        if (toks.length > 3) throw new AsmError(`line ${ln}: lc reset [0|1]`);
+        idx = toks.length === 3 ? range(num(toks[2], ln), 0, 1, "line level", ln) : 0;
+      }
+      return [7, (SYS_SUB[key] << 5) | idx];
+    }
+    throw new AsmError(`line ${ln}: unknown instruction '${mn}'`);
+  }
+  function assemble(src) {
+    let sideCount = 0, sideOpt = 0, sidePindir = 0, wrapBottom = null, wrapTop = null;
+    const labels = {}, insts = [];
+    src.split(/\r?\n/).forEach((raw, i) => {
+      const ln = i + 1;
+      let line = raw.split(";")[0].trim().toLowerCase();
+      for (;;) {
+        const m = line.match(/^([a-z_]\w*):\s*(.*)$/);
+        if (!m) break;
+        if (has(labels, m[1])) throw new AsmError(`line ${ln}: duplicate label '${m[1]}'`);
+        labels[m[1]] = insts.length;
+        line = m[2].trim();
+      }
+      if (!line) return;
+      if (line.startsWith(".side_set")) {
+        const p = line.split(/\s+/);
+        sideCount = range(num(p[1], ln), 0, 2, "side_set count", ln);
+        sideOpt = p.slice(2).includes("opt") ? 1 : 0;
+        sidePindir = p.slice(2).includes("pindirs") ? 1 : 0;
+        return;
+      }
+      if (line === ".wrap_target") { wrapBottom = insts.length; return; }
+      if (line === ".wrap") { wrapTop = insts.length - 1; return; }
+      if (line.startsWith(".")) throw new AsmError(`line ${ln}: unknown directive '${line}'`);
+      insts.push([ln, line]);
+    });
+    if (!insts.length) throw new AsmError("empty program");
+    if (insts.length > IMEM_DEPTH) throw new AsmError(`program has ${insts.length} instructions, max ${IMEM_DEPTH}`);
+    const words = insts.map(([ln, text]) => {
+      let delay = 0, side = null, m = text.match(/\[\s*(\w+)\s*\]\s*$/);
+      if (m) { delay = num(m[1], ln); text = text.slice(0, m.index).trim(); }
+      m = text.match(/\bside\s+(\w+)\s*$/);
+      if (m) { side = num(m[1], ln); text = text.slice(0, m.index).trim(); }
+      const sd = encodeSd(delay, side, sideCount, sideOpt, ln);
+      const [op, args] = encodeBody(text, labels, ln);
+      return (op << 13) | (sd << 8) | args;
+    });
+    return { words, wrap_bottom: wrapBottom !== null ? wrapBottom : 0,
+             wrap_top: wrapTop !== null ? wrapTop : words.length - 1,
+             side_count: sideCount, side_opt: sideOpt, side_pindir: sidePindir, labels };
+  }
+
+  // ------------------------------------------------------------------ model
+  const CFG_FIELDS = {
+    clkdiv_int: [0, 0, 16], clkdiv_frac: [1, 0, 8],
+    out_base: [2, 0, 5], out_count: [2, 5, 5], in_base: [2, 10, 5],
+    set_base: [3, 0, 5], set_count: [3, 5, 3], side_base: [3, 8, 5], side_count: [3, 13, 2], side_opt: [3, 15, 1],
+    jmp_pin: [4, 0, 5], out_shr: [4, 5, 1], in_shr: [4, 6, 1], autopull: [4, 7, 1], autopush: [4, 8, 1], side_pindir: [4, 9, 1],
+    pull_thresh: [5, 0, 5], push_thresh: [5, 5, 5], wrap_bottom: [6, 0, 5], wrap_top: [6, 5, 5],
+    crc_poly: [7, 0, 16], crc_init: [8, 0, 16], crc_width: [9, 0, 5], crc_reflect: [9, 5, 1], crc_snoop_in: [9, 6, 1],
+    linecode: [10, 0, 2], stuff_n: [10, 2, 4], stuff_any: [10, 6, 1], lc_diff: [10, 7, 1],
+  };
+  const N_CFG_REGS = 11;
+  const bitrev16 = v => { let r = 0; for (let i = 0; i < 16; i++) r |= ((v >> i) & 1) << (15 - i); return r; };
+
+  class Engine {
+    constructor(idx, chip) {
+      this.idx = idx; this.chip = chip;
+      this.imem = new Array(32).fill(0);
+      this.regs = new Array(N_CFG_REGS).fill(0); this.regs[0] = 1;
+      this.enabled = false; this.pending = null; this.txf = []; this.rxf = [];
+      this.restart();
+    }
+    restart() {
+      this.pc = 0; this.x = 0; this.y = 0; this.osr = 0; this.osr_cnt = 16; this.isr = 0; this.isr_cnt = 0;
+      this.delay = 0; this.acc = 0; this.crc = 0; this.crc_on = false; this.crc_pend = null; this.crc_read = 0;
+      this.irq = false; this.lcReset(0); this.txf.length = 0; this.rxf.length = 0;
+    }
+    f(name) { const [r, lsb, w] = CFG_FIELDS[name]; return (this.regs[r] >> lsb) & ((1 << w) - 1); }
+    get clkdiv() { return (this.f("clkdiv_int") || 65536) * 256 + this.f("clkdiv_frac"); }
+    get pullThresh() { return Math.min(this.f("pull_thresh") || 16, 16); }
+    get pushThresh() { return Math.min(this.f("push_thresh") || 16, 16); }
+    get crcWidth() { return Math.min(this.f("crc_width") || 16, 16); }
+    get crcMask() { return (1 << this.crcWidth) - 1; }
+    // line coder
+    lcReset(level) { this.lc_lvl = level & 1; this.lc_run = 0; this.lc_last = 0; this.lc_stuff = 0; this.lc_half = 0; this.lc_h1 = 0; }
+    lcEmit(raw, level) {
+      const mode = this.f("linecode");
+      if (mode === 1) this.lc_lvl = raw;
+      else if (mode === 2) { if (raw === 0) this.lc_lvl ^= 1; }
+      else this.lc_lvl = level;
+      const diff = this.f("lc_diff");
+      this.chip.drive(this.idx, this.f("out_base"), diff ? 2 : 1, this.lc_lvl | ((this.lc_lvl ^ 1) << 1));
+    }
+    lcCount(bit) {
+      if (this.f("stuff_any")) this.lc_run = bit === this.lc_last ? Math.min(15, this.lc_run + 1) : 1;
+      else this.lc_run = bit ? Math.min(15, this.lc_run + 1) : 0;
+      this.lc_last = bit;
+      const n = this.f("stuff_n");
+      if (n && this.lc_run >= n) this.lc_stuff = 1;
+    }
+    jmpPinCond() { const p = this.chip.pinIn(this.f("jmp_pin")); return this.f("linecode") ? p === this.lc_lvl : p === 1; }
+    lcStuffBit() { return this.f("stuff_any") ? this.lc_last ^ 1 : 0; }
+    lcAfterStuff(bit) { this.lc_stuff = 0; this.lc_last = bit; this.lc_run = this.f("stuff_any") ? 1 : 0; }
+    readPins(base, n) { let v = 0; for (let i = 0; i < n; i++) v |= this.chip.pinIn((base + i) % NPINS) << i; return v; }
+    crcAlign(v) { return ((v & this.crcMask) << (16 - this.crcWidth)) & MASK16; }
+    crcValue(raw) { return (raw === undefined ? this.crc : raw) >> (16 - this.crcWidth); }
+    crcFeed(bit) {
+      const top = (this.crc >> 15) & 1;
+      this.crc = (this.crc << 1) & MASK16;
+      if (top ^ bit) this.crc ^= this.crcAlign(this.f("crc_poly"));
+    }
+    shiftOut(n) {
+      const mask = (1 << n) - 1; let data, wire = [];
+      if (this.f("out_shr")) { data = this.osr & mask; this.osr >>>= n; for (let i = 0; i < n; i++) wire.push((data >> i) & 1); }
+      else { data = (this.osr >> (16 - n)) & mask; this.osr = (this.osr << n) & MASK16; for (let i = 0; i < n; i++) wire.push((data >> (n - 1 - i)) & 1); }
+      this.osr_cnt = Math.min(16, this.osr_cnt + n);
+      if (this.crc_on && !this.f("crc_snoop_in")) this.crc_pend = wire;
+      return data;
+    }
+    shiftIn(v, n) {
+      v &= (1 << n) - 1;
+      if (this.f("in_shr")) this.isr = ((this.isr >>> n) | (v << (16 - n))) & MASK16;
+      else this.isr = ((this.isr << n) | v) & MASK16;
+      this.isr_cnt = Math.min(16, this.isr_cnt + n);
+      if (this.crc_on && this.f("crc_snoop_in")) { const w = []; for (let i = 0; i < n; i++) w.push((v >> i) & 1); this.crc_pend = w; }
+    }
+    clock() {
+      this.crc_read = this.crc;
+      const pend = this.crc_pend; this.crc_pend = null;
+      if (pend && pend.length) for (const b of pend) this.crcFeed(b);
+      if (this.pending !== null) {
+        const [kind, instr] = this.pending; this.pending = null;
+        if (kind === "exec") this.tick(instr); else { this.delay = 0; this.tick(); }
+        return;
+      }
+      if (!this.enabled) return;
+      this.acc += 256;
+      if (this.acc < this.clkdiv) return;
+      this.acc -= this.clkdiv;
+      this.tick();
+    }
+    tick(forced) {
+      const isForced = forced !== undefined;
+      if (!isForced && this.delay > 0) { this.delay -= 1; return; }
+      const instr = isForced ? forced : this.imem[this.pc];
+      const op = instr >> 13, sd = (instr >> 8) & 0x1F, args = instr & 0xFF;
+      const sc = this.f("side_count"), sopt = this.f("side_opt"), dbits = 5 - sc - sopt;
+      const delay = sd & ((1 << dbits) - 1);
+      if (sc && (!sopt || (sd >> 4) & 1)) {
+        const sv = (sd >> dbits) & ((1 << sc) - 1);
+        this.chip.drive(this.idx, this.f("side_base"), sc, sv, this.f("side_pindir"));
+      }
+      const [stalled, nextPc] = this.execute(op, args);
+      if (stalled) return;
+      if (isForced) { if (nextPc !== null) this.pc = nextPc; return; }
+      this.delay = delay;
+      if (nextPc !== null) this.pc = nextPc;
+      else if (this.pc === this.f("wrap_top")) this.pc = this.f("wrap_bottom");
+      else this.pc = (this.pc + 1) & 31;
+    }
+    execute(op, args) {
+      const chip = this.chip;
+      if (op === 0) {
+        const cond = args >> 5, addr = args & 31;
+        const take = [true, this.x === 0, this.x !== 0, this.y === 0, this.y !== 0, this.x !== this.y,
+                      this.jmpPinCond(), this.osr_cnt < this.pullThresh || (this.lc_stuff && [1, 2].includes(this.f("linecode")))][cond];
+        if (cond === 2) this.x = (this.x - 1) & MASK16;
+        if (cond === 4) this.y = (this.y - 1) & MASK16;
+        return [false, take ? addr : null];
+      }
+      if (op === 1) {
+        const pol = args >> 7, src = (args >> 5) & 3, idx = args & 31;
+        let val;
+        if (src === 0) val = chip.pinIn((this.f("in_base") + idx) % NPINS);
+        else if (src === 1) val = chip.pinIn(idx % NPINS);
+        else if (src === 2) val = (chip.flags_q >> (idx & 7)) & 1;
+        else return [false, null];
+        if (val !== pol) return [true, null];
+        if (src === 2 && pol === 1) chip.flagWrite(idx & 7, 0);
+        return [false, null];
+      }
+      if (op === 2) {
+        const src = args >> 5, n = Math.min((args & 31) || 16, 16);
+        if (this.f("linecode") && src === 0 && n === 1) return this.lcIn();
+        const willPush = this.f("autopush") && Math.min(16, this.isr_cnt + n) >= this.pushThresh;
+        if (willPush && this.rxf.length >= FIFO_DEPTH) return [true, null];
+        const v = [this.readPins(this.f("in_base"), n), this.x, this.y, 0, this.isr, this.osr, this.crcValue(this.crc_read), 0][src];
+        this.shiftIn(v, n);
+        if (willPush) { this.rxf.push(this.isr); this.isr = 0; this.isr_cnt = 0; }
+        return [false, null];
+      }
+      if (op === 3) {
+        const dst = args >> 5, n = Math.min((args & 31) || 16, 16);
+        if (this.f("linecode") && dst === 0 && n === 1) return this.lcOut();
+        if (this.f("autopull") && this.osr_cnt >= this.pullThresh) {
+          if (!this.txf.length) return [true, null];
+          this.osr = this.txf.shift(); this.osr_cnt = 0;
+        }
+        const data = this.shiftOut(n);
+        if (dst === 0) chip.drive(this.idx, this.f("out_base"), this.f("out_count"), data);
+        else if (dst === 1) this.x = data;
+        else if (dst === 2) this.y = data;
+        else if (dst === 4) chip.drive(this.idx, this.f("out_base"), this.f("out_count"), data, true);
+        else if (dst === 5) return [false, data & 31];
+        else if (dst === 6) { this.isr = data; this.isr_cnt = n; }
+        return [false, null];
+      }
+      if (op === 4) {
+        const pull = args >> 7, iff = (args >> 6) & 1, blk = (args >> 5) & 1;
+        if (pull) {
+          if (iff && this.osr_cnt < this.pullThresh) return [false, null];
+          if (this.txf.length) this.osr = this.txf.shift();
+          else if (blk) return [true, null];
+          else this.osr = this.x;
+          this.osr_cnt = 0;
+        } else {
+          if (iff && this.isr_cnt < this.pushThresh) return [false, null];
+          if (this.rxf.length < FIFO_DEPTH) this.rxf.push(this.isr);
+          else if (blk) return [true, null];
+          this.isr = 0; this.isr_cnt = 0;
+        }
+        return [false, null];
+      }
+      if (op === 5) {
+        const dst = args >> 5, mop = (args >> 3) & 3, src = args & 7;
+        let v = [this.readPins(this.f("in_base"), 16), this.x, this.y, 0, this.txf.length ? 0 : MASK16,
+                 this.isr, this.osr, this.crcValue(this.crc_read)][src];
+        if (mop === 1) v = ~v & MASK16; else if (mop === 2) v = bitrev16(v);
+        if (dst === 0) chip.drive(this.idx, this.f("out_base"), this.f("out_count"), v);
+        else if (dst === 1) this.x = v;
+        else if (dst === 2) this.y = v;
+        else if (dst === 3) chip.drive(this.idx, this.f("out_base"), this.f("out_count"), v, true);
+        else if (dst === 4) this.crc = this.crcAlign(v);
+        else if (dst === 5) return [false, v & 31];
+        else if (dst === 6) { this.isr = v; this.isr_cnt = 0; }
+        else if (dst === 7) { this.osr = v; this.osr_cnt = 0; }
+        return [false, null];
+      }
+      if (op === 6) {
+        const dst = args >> 5, d = args & 31;
+        if (dst === 0) chip.drive(this.idx, this.f("set_base"), this.f("set_count"), d);
+        else if (dst === 1) this.x = d;
+        else if (dst === 2) this.y = d;
+        else if (dst === 4) chip.drive(this.idx, this.f("set_base"), this.f("set_count"), d, true);
+        return [false, null];
+      }
+      const sub = args >> 5, idx = args & 7;
+      if (sub === 0) chip.flagWrite(idx, 1);
+      else if (sub === 1) chip.flagWrite(idx, 0);
+      else if (sub === 2) this.crc = this.crcAlign(this.f("crc_init"));
+      else if (sub === 3) this.crc_on = true;
+      else if (sub === 4) this.crc_on = false;
+      else if (sub === 5) this.irq = true;
+      else if (sub === 6) this.lcReset(args & 1);
+      return [false, null];
+    }
+    lcOut() {
+      const mode = this.f("linecode");
+      if (mode !== 3 && this.lc_stuff) { const raw = this.lcStuffBit(); this.lcEmit(raw); this.lcAfterStuff(raw); return [false, null]; }
+      if (this.f("autopull") && this.osr_cnt >= this.pullThresh) {
+        if (!this.txf.length) return [true, null];
+        this.osr = this.txf.shift(); this.osr_cnt = 0;
+      }
+      const b = this.f("out_shr") ? this.osr & 1 : (this.osr >> 15) & 1;
+      if (mode === 3 && !this.lc_half) { this.lcEmit(undefined, b ^ 1); this.lc_half = 1; return [false, null]; }
+      this.shiftOut(1);
+      if (mode === 3) { this.lcEmit(undefined, b); this.lc_half = 0; }
+      else { this.lcEmit(b); this.lcCount(b); }
+      return [false, null];
+    }
+    lcError() { this.irq = true; this.isr = 0; this.isr_cnt = 0; return [false, this.f("wrap_bottom")]; }
+    lcIn() {
+      const mode = this.f("linecode"), s = this.chip.pinIn(this.f("in_base") % NPINS);
+      if (mode === 3 && !this.lc_half) { this.lc_h1 = s; this.lc_half = 1; this.lc_lvl = s; return [false, null]; }
+      const bit = mode !== 2 ? s : (s === this.lc_lvl ? 1 : 0);
+      if (mode !== 3 && this.lc_stuff) {
+        this.lc_lvl = s;
+        const err = bit !== this.lcStuffBit();
+        this.lcAfterStuff(bit);
+        return err ? this.lcError() : [false, null];
+      }
+      const willPush = this.f("autopush") && Math.min(16, this.isr_cnt + 1) >= this.pushThresh;
+      if (willPush && this.rxf.length >= FIFO_DEPTH) return [true, null];
+      if (mode === 3) { this.lc_half = 0; this.lc_lvl = s; if (this.lc_h1 === s) return this.lcError(); }
+      else { this.lc_lvl = s; this.lcCount(bit); }
+      this.shiftIn(bit, 1);
+      if (willPush) { this.rxf.push(this.isr); this.isr = 0; this.isr_cnt = 0; }
+      return [false, null];
+    }
+  }
+
+  class Chip {
+    constructor(n = 3) {
+      this.n = n; this.eng = []; for (let i = 0; i < n; i++) this.eng.push(new Engine(i, this));
+      this.flags_q = 0; this.flags_d = 0;
+      this.sync1 = new Array(NPINS).fill(0); this.sync2 = new Array(NPINS).fill(0);
+      const mk = v => Array.from({ length: n }, () => new Array(NPINS).fill(v));
+      this.out_val = mk(0); this.out_own = mk(false); this.oe_val = mk(0); this.oe_own = mk(false);
+      this.ncycle = 0;
+    }
+    pinIn(i) { return this.sync2[i % NPINS]; }
+    drive(e, base, count, value, dirs) {
+      for (let k = 0; k < Math.min(count, 16); k++) {
+        const p = (base + k) % NPINS;
+        if (dirs) { this.oe_val[e][p] = (value >> k) & 1; this.oe_own[e][p] = true; }
+        else { this.out_val[e][p] = (value >> k) & 1; this.out_own[e][p] = true; }
+      }
+    }
+    resolved() {
+      const val = new Array(NPINS).fill(0), oe = new Array(NPINS).fill(0);
+      for (let p = 0; p < NPINS; p++) {
+        for (let e = this.n - 1; e >= 0; e--) if (this.out_own[e][p]) { val[p] = this.out_val[e][p]; break; }
+        for (let e = this.n - 1; e >= 0; e--) if (this.oe_own[e][p]) { oe[p] = this.oe_val[e][p]; break; }
+      }
+      return [val, oe];
+    }
+    outputs() {
+      const [val, oe] = this.resolved();
+      let uo = 0, uio = 0, uoe = 0;
+      for (let k = 0; k < 7; k++) uo |= val[5 + k] << k;
+      for (let k = 0; k < 8; k++) { uio |= val[12 + k] << k; uoe |= oe[12 + k] << k; }
+      return [uo, uio, uoe];
+    }
+    flagWrite(idx, v) { if (v) this.flags_d |= 1 << idx; else this.flags_d &= ~(1 << idx); }
+    step(ui_in = 0, uio_in = 0) {
+      const [val] = this.resolved(), raw = new Array(NPINS).fill(0);
+      for (let k = 0; k < 5; k++) raw[k] = (ui_in >> (3 + k)) & 1;
+      for (let k = 0; k < 7; k++) raw[5 + k] = val[5 + k];
+      for (let k = 0; k < 8; k++) raw[12 + k] = (uio_in >> k) & 1;
+      this.flags_d = this.flags_q;
+      for (const e of this.eng) e.clock();
+      this.flags_q = this.flags_d;
+      this.sync2 = this.sync1; this.sync1 = raw;
+      this.ncycle += 1;
+      return this.outputs();
+    }
+    // host helpers (transaction level, like Chip.host in model/sim.py)
+    configure(eng, fields) {
+      const regs = this.eng[eng].regs;
+      for (const [name, v] of Object.entries(fields)) {
+        if (!has(CFG_FIELDS, name)) throw new Error(`unknown config field ${name}`);
+        const [r, lsb, w] = CFG_FIELDS[name], m = ((1 << w) - 1) << lsb;
+        regs[r] = ((regs[r] & ~m) | ((v << lsb) & m)) & MASK16;
+      }
+    }
+    load(eng, prog, fields = {}) {
+      prog.words.forEach((w, i) => { this.eng[eng].imem[i] = w & MASK16; });
+      this.configure(eng, Object.assign({ wrap_bottom: prog.wrap_bottom, wrap_top: prog.wrap_top,
+        side_count: prog.side_count, side_opt: prog.side_opt, side_pindir: prog.side_pindir }, fields));
+    }
+    enable(mask, restart = 0) {
+      this.eng.forEach((e, i) => { if ((restart >> i) & 1) e.restart(); e.enabled = !!((mask >> i) & 1); });
+    }
+    txPush(eng, w) { const e = this.eng[eng]; if (e.txf.length < FIFO_DEPTH) { e.txf.push(w & MASK16); return true; } return false; }
+    rxPop(eng) { const e = this.eng[eng]; return e.rxf.length ? e.rxf.shift() : null; }
+  }
+
+  const api = { assemble, AsmError, Chip, CFG_FIELDS, NPINS };
+  if (typeof module !== "undefined" && module.exports) module.exports = api;
+  else root.ProtoEmu = api;
+})(typeof window !== "undefined" ? window : this);
+
+</script>
+<script>
+// Generated by playground/presets.py from programs/ - do not edit
+window.PRESETS = [
+ {
+  "name": "Write your own",
+  "src": "; Write your own protocol here. Every instruction takes 1 tick + [delay] ticks.\n; This example: a square wave on uo0 (SET_BASE = 5 = uo0, SET_COUNT = 1).\n.wrap_target\n    set   pins, 1   [3]\n    set   pins, 0   [3]\n.wrap\n",
+  "cfg": {
+   "set_base": 5,
+   "set_count": 1
+  },
+  "tx": "",
+  "cycles": 120,
+  "loop": false,
+  "note": "Edit the program and the config, then Run."
+ },
+ {
+  "name": "UART TX 8N1",
+  "file": "uart_tx.asm",
+  "src": "; UART TX, 8N1, LSB first\n; Config: CLKDIV = f_clk / (8 * baud), OUT_BASE = SIDE_BASE = TX pin, OUT_COUNT = 1, OUT_SHR = 1\n.side_set 1 opt\n.wrap_target\n    pull  block      side 1 [7]   ; stop bit / idle high, fetch next byte\n    set   x, 7       side 0 [7]   ; start bit, 8 ticks\nbitloop:\n    out   pins, 1                 ; data bit\n    jmp   x--, bitloop      [6]   ; 1 + 7 = 8 ticks per bit\n.wrap\n",
+  "cfg": {
+   "clkdiv_int": 2,
+   "out_base": 5,
+   "out_count": 1,
+   "side_base": 5,
+   "out_shr": 1
+  },
+  "tx": "0x48, 0x69, 0x21",
+  "cycles": 900,
+  "loop": false,
+  "note": "uo0 = TX, 16 clocks per bit. 'Hi!' LSB first: start bit, 8 data bits, stop bit."
+ },
+ {
+  "name": "SPI mode 0 (MOSI looped to MISO)",
+  "file": "spi_mode0.asm",
+  "src": "; SPI controller, mode 0 (CPOL=0, CPHA=0), full duplex, MSB first\n; Config: SIDE_BASE = SCK, OUT_BASE = MOSI, IN_BASE = MISO, OUT_COUNT = 1\n;         AUTOPULL = AUTOPUSH = 1, PULL_THRESH = PUSH_THRESH = 8, OUT_SHR = IN_SHR = 0\n;         Host writes bytes left-aligned (byte << 8). SCK = tick_rate / 4\n.side_set 1\n.wrap_target\n    out   pins, 1   side 0 [1]    ; MOSI changes while SCK low\n    in    pins, 1   side 1 [1]    ; SCK rises, sample MISO\n.wrap\n",
+  "cfg": {
+   "clkdiv_int": 2,
+   "side_base": 6,
+   "out_base": 5,
+   "out_count": 1,
+   "in_base": 0,
+   "autopull": 1,
+   "autopush": 1,
+   "pull_thresh": 8,
+   "push_thresh": 8
+  },
+  "tx": "0xA500, 0x3C00, 0x0F00",
+  "cycles": 260,
+  "loop": true,
+  "note": "uo1 = SCK, uo0 = MOSI looped back to ui3 = MISO: every byte comes back in the RX FIFO."
+ },
+ {
+  "name": "PWM / servo",
+  "file": "pwm.asm",
+  "src": "; PWM / servo / pulse generator: each period takes two TX words, high time then low time,\n; in ticks. High = H + 2 ticks, low = L + 6 ticks for words H, L (loop overhead).\n; Example, hobby servo at tick = 1 us (CLKDIV = f_clk / 1 MHz): 20 ms period, 1.5 ms pulse\n; -> H = 1498, L = 18494.\n; Pin: OUT = SET_BASE (SET_COUNT 1).\n.wrap_target\n    pull  block\n    mov   x, osr                  ; high ticks - 2\n    pull  block\n    mov   y, osr                  ; low ticks - 6\n    set   pins, 1\nhigh:\n    jmp   x--, high\n    set   pins, 0\nlow:\n    jmp   y--, low\n.wrap\n",
+  "cfg": {
+   "set_base": 5,
+   "set_count": 1
+  },
+  "tx": "18, 74, 48, 44, 78, 14",
+  "cycles": 400,
+  "loop": false,
+  "note": "Each period = two words: high - 2 and low - 6 ticks (20, 80 / 50, 50 / 80, 20)."
+ },
+ {
+  "name": "WS2812 LEDs",
+  "file": "ws2812.asm",
+  "src": "; WS2812 / NeoPixel driver, 800 kHz, one TX word per color byte ([15:8], GRB order).\n; Bit = 10 ticks: '1' = 7 high + 3 low, '0' = 2 high + 8 low.\n; Config: SIDE_BASE = DOUT, CLKDIV = f_clk / 8 MHz (60 MHz: 7.5), OUT_SHR = 0,\n;         AUTOPULL = 1, PULL_THRESH = 8. An empty FIFO leaves DOUT low (= reset/latch).\n.side_set 1\n.wrap_target\nbitloop:\n    out   x, 1          side 0 [2]   ; low  3 ticks, fetch next bit\n    jmp   !x, do_zero   side 1 [1]   ; high 2 ticks\ndo_one:\n    jmp   bitloop       side 1 [4]   ; high 5 more ticks\ndo_zero:\n    nop                 side 0 [4]   ; low  5 ticks\n.wrap\n",
+  "cfg": {
+   "clkdiv_int": 7,
+   "clkdiv_frac": 128,
+   "side_base": 6,
+   "out_shr": 0,
+   "autopull": 1,
+   "pull_thresh": 8
+  },
+  "tx": "0xFF00, 0x0000, 0x8000",
+  "cycles": 1900,
+  "loop": false,
+  "note": "uo1 = DIN. GRB bytes in the top 8 bits; long pulse = 1, short pulse = 0."
+ },
+ {
+  "name": "Manchester (line coder)",
+  "file": "manchester_tx_lc.asm",
+  "src": "; Manchester transmitter using the line coder (IEEE 802.3: 1 = low then high).\n; One instruction: every OUT drives one half bit; the line coder consumes a data bit\n; every second OUT. Half bit = 1 + delay ticks: up to f_clk / 2 bit/s with CLKDIV 1.\n; Pin: TXD = OUT_BASE. Config: LINECODE 3, OUT_SHR 1 (LSB first), AUTOPULL 1.\n; The line holds its last level when the FIFO runs empty.\n.wrap_target\n    out   pins, 1      [1]        ; half bit: 2 ticks (example)\n.wrap\n",
+  "cfg": {
+   "out_base": 5,
+   "out_shr": 1,
+   "autopull": 1,
+   "pull_thresh": 8,
+   "linecode": 3
+  },
+  "tx": "0x55, 0xA7",
+  "cycles": 80,
+  "loop": false,
+  "note": "One instruction. The line coder sends each bit as two halves: 1 = low then high."
+ },
+ {
+  "name": "USB low speed TX (line coder)",
+  "file": "usb_ls_tx_lc.asm",
+  "src": "; USB low-speed transmitter using the hardware line coder: NRZI and bit stuffing in the\n; LINECODE unit, so the program only moves bits and makes the EOP (14 instructions,\n; compare usb_ls_tx.asm: 24 with stuffing in software).\n; 8 ticks per bit: CLKDIV = f_clk / 12 MHz (30 MHz: 2.5).\n; Pins: D+ = OUT_BASE = SET_BASE, D- = next pin (LC_DIFF drives it inverted), SET_COUNT 2.\n; Config: LINECODE 2 (NRZI), STUFF_N 6, LC_DIFF 1, OUT_SHR 1, AUTOPULL 1, PULL_THRESH 8.\n; TX words: one byte each, LSB first: SYNC (0x80), PID, data, CRC16. When the FIFO is\n; empty at a byte boundary (and no stuff bit is pending) the engine sends EOP.\n    set   pins, 2                 ; J (D+ 0, D- 1)\nidle:\n    mov   x, status\n    jmp   !x, start\n    jmp   idle\nstart:\n    lc    reset 0                 ; NRZI level J, run count 0\nbit:\n    out   pins, 1      [4]        ; t0-4: data bit, or a stuffed 0 (consumes no data)\n    jmp   !osre, more             ; t5: OSR has bits, or a stuff bit is pending\n    mov   x, status               ; t6\n    jmp   !x, bit                 ; t7: next byte in the FIFO\n    set   pins, 0      [15]       ; EOP: SE0 for 2 bits\n    set   pins, 2      [7]        ; J for 1 bit\n    jmp   idle\nmore:\n    nop                           ; t6\n    jmp   bit                     ; t7\n",
+  "cfg": {
+   "clkdiv_int": 2,
+   "clkdiv_frac": 128,
+   "out_base": 5,
+   "set_base": 5,
+   "set_count": 2,
+   "out_shr": 1,
+   "autopull": 1,
+   "pull_thresh": 8,
+   "linecode": 2,
+   "stuff_n": 6,
+   "lc_diff": 1
+  },
+  "tx": "0x80, 0xC3, 0xFF, 0xFF, 0x01",
+  "cycles": 1200,
+  "loop": false,
+  "note": "uo0 = D+, uo1 = D-. NRZI and bit stuffing (after six 1s) by the line coder; EOP = SE0."
+ },
+ {
+  "name": "DMX512",
+  "file": "dmx512_tx.asm",
+  "src": "; DMX512-A transmitter: BREAK, MARK-AFTER-BREAK, then slots (start code + up to 512 levels)\n; at 250 kbit/s, 8N2, LSB first. A packet starts when the TX FIFO fills after idle and ends\n; when it runs empty (the line then marks).\n; Tick = 1 us: CLKDIV = f_clk / 1 MHz (30 MHz: 30). 4 ticks per bit.\n; Pins: TX = OUT_BASE = SET_BASE (counts 1). Config: OUT_SHR 1.\n; TX words: one slot value each (first one is the start code, 0 for dimmer data).\n    set   pins, 1                 ; idle: mark\nidle:\n    mov   x, status\n    jmp   !x, brk\n    jmp   idle\nbrk:\n    set   pins, 0      [31]       ; BREAK: 96 us (>= 92 us)\n    nop                [31]\n    nop                [31]\n    set   pins, 1      [11]       ; MARK AFTER BREAK: 12 us\nslot:\n    pull  block\n    set   pins, 0      [2]        ; start bit (3 + set x = 4 ticks)\n    set   x, 7\nbits:\n    out   pins, 1      [2]\n    jmp   x--, bits               ; 4 ticks per bit\n    set   pins, 1      [7]        ; 2 stop bits\n    mov   x, status\n    jmp   !x, slot                ; next slot\n    jmp   idle\n",
+  "cfg": {
+   "clkdiv_int": 1,
+   "out_base": 5,
+   "set_base": 5,
+   "out_shr": 1,
+   "out_count": 1,
+   "set_count": 1
+  },
+  "tx": "0, 10, 255",
+  "cycles": 360,
+  "loop": false,
+  "note": "BREAK, MARK AFTER BREAK, then 8N2 slots (start code, levels)."
+ },
+ {
+  "name": "Modbus RTU (CRC by the engine)",
+  "file": "modbus_rtu_tx.asm",
+  "src": "; Modbus RTU transmitter, 8N2, with the CRC-16 computed by the CRC unit and appended by the\n; engine: the host sends only address, function and data.\n; CRC unit: POLY 0x8005, INIT 0xFFFF, WIDTH 16, snooping OUT. Fed LSB first, the register\n; holds the bit-reversed Modbus CRC, so `mov osr, ::crc` gives the CRC to send (low byte\n; first, LSB first). A frame ends when the TX FIFO is empty after a byte.\n; 8 ticks per bit: CLKDIV = f_clk / (8 x baud). Pins: TX = OUT_BASE = SET_BASE.\n; Config: OUT_SHR 1, CRC_POLY 0x8005, CRC_INIT 0xFFFF, CRC_WIDTH 16.\n    set   pins, 1\nidle:\n    mov   x, status\n    jmp   !x, frame\n    jmp   idle\nframe:\n    crc   reset\n    crc   on\nnext:\n    pull  block\n    set   pins, 0      [6]        ; start bit\n    set   x, 7\nbits:\n    out   pins, 1      [6]        ; data bit (fed to the CRC)\n    jmp   x--, bits\n    set   pins, 1      [14]       ; 2 stop bits\n    mov   x, status\n    jmp   !x, next                ; more bytes in this frame\n    crc   off\n    mov   osr, ::crc              ; CRC, LSB of the low byte first\n    set   y, 1\ncbyte:\n    set   pins, 0      [6]\n    set   x, 7\ncbits:\n    out   pins, 1      [6]\n    jmp   x--, cbits\n    set   pins, 1      [14]\n    jmp   y--, cbyte              ; low byte, then high byte\n    jmp   idle\n",
+  "cfg": {
+   "clkdiv_int": 1,
+   "out_base": 5,
+   "set_base": 5,
+   "out_shr": 1,
+   "crc_poly": 32773,
+   "crc_init": 65535,
+   "crc_width": 16,
+   "out_count": 1,
+   "set_count": 1
+  },
+  "tx": "0x01, 0x03, 0x00, 0x00, 0x00, 0x0A",
+  "cycles": 1000,
+  "loop": false,
+  "note": "The host sends 6 bytes; the engine appends the CRC-16 (C5 CD)."
+ },
+ {
+  "name": "DShot600",
+  "file": "dshot.asm",
+  "src": "; DShot ESC protocol (drones): 16-bit frames (11-bit throttle, telemetry bit, 4-bit CRC\n; built by the host), MSB first. 16 ticks per bit: 1 = 12 high + 4 low, 0 = 6 high + 10 low.\n; DShot600: bit 1.67 us -> CLKDIV = f_clk / 9.6 MHz (30 MHz: 3.125).\n; Pin: OUT = SET_BASE (SET_COUNT 1). Config: OUT_SHR 0, AUTOPULL 1, PULL_THRESH 16.\n; The line idles low between frames (the engine waits in OUT for the next word).\n    out   x, 1                    ; first bit\n.wrap_target\nbit:\n    set   pins, 1      [4]        ; 5 ticks high\n    jmp   !x, zero                ; 6\n    nop                [5]        ; 1: 12 ticks high\n    set   pins, 0      [1]        ;    2 low\n    out   x, 1                    ;    1 low (next bit)\n    jmp   bit                     ;    1 low\nzero:\n    set   pins, 0      [8]        ; 0: 6 high, 9 low\n    out   x, 1                    ;    + 1 low\n.wrap\n",
+  "cfg": {
+   "set_base": 5,
+   "set_count": 1,
+   "autopull": 1,
+   "pull_thresh": 16
+  },
+  "tx": "0x82C6",
+  "cycles": 300,
+  "loop": false,
+  "note": "16 ticks per bit: 1 = 12 high, 0 = 6 high."
+ },
+ {
+  "name": "I2S stereo",
+  "file": "i2s_tx.asm",
+  "src": "; I2S transmitter, 16-bit stereo (Philips format: WS changes one BCLK before the MSB).\n; BCLK = tick / 2. Words alternate: a dummy word first (receivers lock on the first WS edge),\n; then left, right, left, right, ... (WS = 0 left, 1 right, as in the I2S specification).\n; Pins: SD = OUT_BASE (OUT_COUNT 1), BCLK = SIDE_BASE, WS = SIDE_BASE + 1 (SIDE_COUNT 2).\n; Config: OUT_SHR 0 (MSB first), AUTOPULL 1, PULL_THRESH 16.\n.side_set 2                       ; side value: bit 0 = BCLK, bit 1 = WS\n    set   x, 14         side 3\n.wrap_target\nright:\n    out   pins, 1       side 2\n    jmp   x--, right    side 3\n    out   pins, 1       side 0    ; last bit of the right word, WS already low\n    set   x, 14         side 1\nleft:\n    out   pins, 1       side 0\n    jmp   x--, left     side 1\n    out   pins, 1       side 2    ; last bit of the left word, WS already high\n    set   x, 14         side 3\n.wrap\n",
+  "cfg": {
+   "out_base": 5,
+   "out_count": 1,
+   "side_base": 6,
+   "autopull": 1,
+   "pull_thresh": 16
+  },
+  "tx": "0, 0x1234, 0xABCD",
+  "cycles": 120,
+  "loop": false,
+  "note": "uo1 = BCLK, uo2 = WS, uo0 = SD. WS changes one BCLK before the MSB."
+ },
+ {
+  "name": "Wiegand 26",
+  "file": "wiegand_tx.asm",
+  "src": "; Wiegand transmitter (access-control readers): each bit is a low pulse on D0 (bit 0) or D1\n; (bit 1), lines idle high. Tick = 10 us (CLKDIV = f_clk / 100 kHz): 50 us pulse, 2 ms\n; bit period.\n; Pins: D0 = SET_BASE, D1 = SET_BASE + 1 (SET_COUNT 2). Config: OUT_SHR 0, AUTOPULL 1,\n; PULL_THRESH 16.\n; TX words: header = number of bits - 1, then the bits MSB first, 16 per word (26-bit\n; format: even parity, 8-bit facility, 16-bit card, odd parity; built by the host).\n    set   pins, 3                 ; both lines high\n.wrap_target\n    pull  block                   ; header (drops unused bits of the last frame)\n    out   x, 16\nbit:\n    out   y, 1\n    jmp   !y, zero\n    set   pins, 1      [4]        ; D1 low 50 us: bit 1\n    jmp   gap\nzero:\n    set   pins, 2      [4]        ; D0 low 50 us: bit 0\ngap:\n    set   pins, 3      [31]       ; lines high for the rest of the 2 ms bit\n    set   y, 4\nwait:\n    jmp   y--, wait    [31]\n    jmp   x--, bit\n.wrap\n",
+  "cfg": {
+   "clkdiv_int": 1,
+   "set_base": 5,
+   "set_count": 2,
+   "autopull": 1,
+   "pull_thresh": 16
+  },
+  "tx": "25, 0xBDD9, 0x3740",
+  "cycles": 5400,
+  "loop": false,
+  "note": "uo0 = D0, uo1 = D1: one low pulse per bit."
+ },
+ {
+  "name": "DALI (line coder, bi-phase)",
+  "file": "dali_tx.asm",
+  "src": "; DALI forward frame transmitter (IEC 62386): start bit, 16 bits (address, command) MSB\n; first, bi-phase coded by the line coder (1 = low then high), stop bits = idle high.\n; 1200 bit/s; 8 ticks per half bit: CLKDIV = f_clk / 19200 (30 MHz: 1562.5).\n; Pin: TX = OUT_BASE = SET_BASE (to a DALI interface). Config: LINECODE 3 (Manchester),\n; OUT_SHR 0. TX words: one 16-bit forward frame each.\n    set   pins, 1                 ; idle high\n.wrap_target\n    pull  block\n    set   pins, 0      [7]        ; start bit (a 1): low half\n    set   pins, 1      [6]        ;                  high half (7 + set x)\n    set   x, 31                   ; 32 half bits\nhalf:\n    out   pins, 1      [6]        ; line coder: first OUT = ~bit, second OUT = bit\n    jmp   x--, half\n    set   pins, 1      [31]       ; stop: idle high >= 2 bits\n.wrap\n",
+  "cfg": {
+   "clkdiv_int": 1,
+   "out_base": 5,
+   "set_base": 5,
+   "linecode": 3,
+   "out_count": 1,
+   "set_count": 1
+  },
+  "tx": "0xFF90",
+  "cycles": 330,
+  "loop": false,
+  "note": "Start bit then 16 bits; 1 = low then high."
+ }
+];
+
+</script>
+<script>
+(function () {
+  const P = window.ProtoEmu, $ = id => document.getElementById(id);
+  let trace = null;
+  const sel = $("preset");
+  PRESETS.forEach((p, i) => { const o = document.createElement("option"); o.value = i; o.textContent = p.name; sel.appendChild(o); });
+  function loadPreset(i) {
+    const p = PRESETS[i];
+    $("src").value = p.src; $("cfg").value = JSON.stringify(p.cfg, null, 1).replace(/\n\s*/g, " ");
+    $("tx").value = p.tx; $("cycles").value = p.cycles; $("loop").checked = !!p.loop;
+    $("note").textContent = p.note || "";
+    run();
+  }
+  sel.addEventListener("change", () => loadPreset(+sel.value));
+  const hex = (v, n) => "0x" + v.toString(16).toUpperCase().padStart(n, "0");
+  function parseWords(s) {
+    return s.split(/[\s,]+/).filter(x => x).map(t => {
+      const v = /^0x/i.test(t) ? parseInt(t, 16) : /^0b/i.test(t) ? parseInt(t.slice(2), 2) : parseInt(t, 10);
+      if (isNaN(v) || v < 0 || v > 0xFFFF) throw new Error("bad TX word '" + t + "'");
+      return v;
+    });
+  }
+  function run() {
+    const msg = $("msg"); msg.className = ""; msg.textContent = "";
+    let prog, cfg, words, cycles = Math.max(10, Math.min(200000, +$("cycles").value || 500));
+    try {
+      prog = P.assemble($("src").value);
+      cfg = JSON.parse($("cfg").value || "{}");
+      words = parseWords($("tx").value);
+    } catch (e) { msg.className = "err"; msg.textContent = e.message; return; }
+    const chip = new P.Chip(3);
+    try { chip.load(0, prog, cfg); } catch (e) { msg.className = "err"; msg.textContent = e.message; return; }
+    chip.enable(1, 1);
+    const loop = $("loop").checked, rows = [], rx = [];
+    let k = 0, uo = 0, stalls = 0;
+    for (let c = 0; c < cycles; c++) {
+      while (k < words.length && chip.txPush(0, words[k])) k++;
+      const out = chip.step(loop ? (uo & 1) << 3 : 0, 0);
+      uo = out[0];
+      rows.push(out);
+      let v; while ((v = chip.rxPop(0)) !== null) rx.push(v);
+    }
+    trace = { rows, cycles };
+    const e = chip.eng[0];
+    $("stats").innerHTML = `<span>instructions <b>${prog.words.length}</b>/32</span>
+      <span>wrap <b>${prog.wrap_bottom}..${prog.wrap_top}</b></span><span>PC <b>${e.pc}</b></span>
+      <span>X <b>${hex(e.x, 4)}</b></span><span>Y <b>${hex(e.y, 4)}</b></span>
+      <span>TX words used <b>${k}</b>/${words.length}</span><span>IRQ <b>${e.irq ? 1 : 0}</b></span>`;
+    $("rx").textContent = rx.length ? rx.map(v => hex(v, 4)).join("  ") : "(none)";
+    $("lst").textContent = prog.words.map((w, i) => String(i).padStart(2, "0") + ": " + hex(w, 4)).join("\n");
+    draw();
+  }
+  function draw() {
+    if (!trace) return;
+    const cv = $("wave"), css = getComputedStyle(document.documentElement);
+    const col = n => css.getPropertyValue(n).trim();
+    const sig = [];
+    for (let b = 0; b < 7; b++) sig.push(["uo" + b, r => (r[0] >> b) & 1]);
+    for (let b = 0; b < 8; b++) sig.push(["uio" + b, r => (r[1] >> b) & 1, r => (r[2] >> b) & 1]);
+    const used = sig.filter(s => trace.rows.some(r => s[1](r) || (s[2] && s[2](r))));
+    const show = used.length ? used : sig.slice(0, 3);
+    const zoom = +$("zoom").value, lane = 34, left = 54;
+    const w = Math.max(cv.parentElement.clientWidth - 24, 300);
+    const dpr = window.devicePixelRatio || 1;
+    cv.style.width = w + "px"; cv.style.height = (show.length * lane + 26) + "px";
+    cv.width = w * dpr; cv.height = (show.length * lane + 26) * dpr;
+    const g = cv.getContext("2d"); g.scale(dpr, dpr);
+    g.clearRect(0, 0, w, show.length * lane + 26);
+    const n = trace.rows.length, px = zoom / 4, span = Math.min(n, Math.floor((w - left - 6) / px));
+    $("zl").textContent = `${span} of ${n} cycles shown`;
+    g.font = "12px ui-monospace, Menlo, monospace";
+    g.strokeStyle = col("--line"); g.lineWidth = 1;
+    const step = Math.pow(10, Math.ceil(Math.log10(span / 8)));
+    g.fillStyle = col("--muted");
+    for (let c = 0; c <= span; c += step) {
+      const x = left + c * px;
+      g.beginPath(); g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, show.length * lane); g.stroke();
+      g.fillText(String(c), x + 2, show.length * lane + 16);
+    }
+    show.forEach((s, i) => {
+      const y0 = i * lane + 8, hgt = lane - 16;
+      g.fillStyle = col("--text"); g.fillText(s[0], 6, y0 + hgt / 2 + 4);
+      if (s[2]) {                                   // output enable shading for uio pins
+        g.fillStyle = col("--oe"); g.globalAlpha = 0.18;
+        for (let c = 0; c < span; c++) if (s[2](trace.rows[c])) g.fillRect(left + c * px, y0 - 3, px + 0.5, hgt + 6);
+        g.globalAlpha = 1;
+      }
+      g.strokeStyle = col("--hi"); g.lineWidth = 1.6; g.beginPath();
+      let prev = null;
+      for (let c = 0; c < span; c++) {
+        const v = s[1](trace.rows[c]), x = left + c * px, y = v ? y0 : y0 + hgt;
+        if (prev === null) g.moveTo(x, y); else if (prev !== v) g.lineTo(x, y);
+        g.lineTo(x + px, y); prev = v;
+      }
+      g.stroke();
+    });
+  }
+  $("run").addEventListener("click", run);
+  $("zoom").addEventListener("input", draw);
+  window.addEventListener("resize", draw);
+  $("share").addEventListener("click", () => {
+    const t = $("src").value + "\n; config: " + $("cfg").value + "\n; tx: " + $("tx").value + "\n";
+    if (navigator.clipboard) navigator.clipboard.writeText(t).then(() => { $("msg").textContent = "Program copied."; },
+      () => { $("msg").textContent = "Copy failed; select the text instead."; });
+  });
+  loadPreset(1);
+})();
+</script>
+</body>
+</html>

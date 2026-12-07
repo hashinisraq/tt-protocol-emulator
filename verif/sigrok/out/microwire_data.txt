@@ -1,0 +1,2 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/microwire_data.vcd -P microwire:cs=uo3:sk=uo1:si=uo2:so=ui3,eeprom93xx:addresssize=7:wordsize=16 -A eeprom93xx=so-data
+eeprom93xx-1: Data: 0xbeef

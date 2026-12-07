@@ -1066,3 +1066,434 @@ class CANNode:
             self.left -= 1
             if self.left == 0:
                 self.state, self.drive = "idle", 1
+
+
+# ------------------------------------------------------------------ HDLC / SDLC
+def hdlc_fcs(data):
+    """CRC-16/X-25 (HDLC FCS): reflected 0x1021, init 0xFFFF, final XOR 0xFFFF."""
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0x8408 if crc & 1 else crc >> 1
+    return crc ^ 0xFFFF
+
+
+def hdlc_frame(data):
+    """Frame bytes as sent between flags: data + FCS (low byte first)."""
+    fcs = hdlc_fcs(data)
+    return list(data) + [fcs & 0xFF, fcs >> 8]
+
+
+def hdlc_decode_wave(levels, cpb):
+    """Independent NRZ HDLC decoder: sample mid-bit, find flags, delete zeros after five
+    1s, split frames. Returns a list of byte lists (between flags, FCS included)."""
+    t1 = next(i for i, v in enumerate(levels) if v == 1)        # line driven (marking)
+    t0 = next(i for i in range(t1, len(levels)) if levels[i] == 0)
+    bits = [levels[t] for t in range(t0 + cpb // 2, len(levels), cpb)]
+    frames, cur, run, i = [], None, 0, 0
+    while i < len(bits):
+        if bits[i:i + 8] == [0, 1, 1, 1, 1, 1, 1, 0]:
+            if cur:
+                frames.append([sum(cur[8 * j + k] << k for k in range(8))
+                               for j in range(len(cur) // 8)])
+            cur, run, i = [], 0, i + 8
+            continue
+        if cur is not None:
+            b = bits[i]
+            if run == 5:
+                if b == 1:                       # 7+ ones: abort / idle marking
+                    cur = None
+                run = 0
+            else:
+                cur.append(b)
+                run = run + 1 if b else 0
+        i += 1
+    return frames
+
+
+def hdlc_rx_frames(words):
+    """Split hdlc_rx.asm RX words into frames (non-empty runs between markers)."""
+    frames, cur = [], []
+    for w in words:
+        if w == 0xFFFF:
+            if cur:
+                frames.append(cur)
+            cur = []
+        else:
+            cur.append(w >> 8)
+    return frames
+
+
+# ------------------------------------------------------------------ CAN, destuffed stream
+def can_parse_destuffed(bits):
+    """Parse a destuffed bit stream starting at SOF: (ident, data, crc_ok)."""
+    assert bits[0] == 0, "no SOF"
+    ident = sum(bits[1 + k] << (10 - k) for k in range(11))
+    dlc = sum(bits[15 + k] << (3 - k) for k in range(4))
+    n = 19 + 8 * min(dlc, 8)
+    data = [sum(bits[19 + 8 * d + k] << (7 - k) for k in range(8)) for d in range(min(dlc, 8))]
+    crc = sum(bits[n + k] << (14 - k) for k in range(15))
+    return ident, data, crc == can_crc15(bits[:n])
+
+
+# ================================================================== Phase 3 protocols
+def sample_bits(levels, start, period, n):
+    """n bits sampled mid-bit from a start edge index."""
+    return [levels[int(start + period * (k + 0.5))] for k in range(n)]
+
+
+def uart_frames(levels, period, nbits=8, parity=None, stop=1, idle_first=True):
+    """Generic async serial decoder: returns [(byte, start_index)]; checks stop bits and
+    optional parity ('even' / 'odd')."""
+    out, i, n = [], 0, len(levels)
+    if idle_first:
+        while i < n and levels[i] == 0:
+            i += 1
+    total = 1 + nbits + (1 if parity else 0) + stop
+    while True:
+        while i < n and levels[i] == 1:
+            i += 1
+        if i + period * total >= n:
+            return out
+        bits = sample_bits(levels, i, period, total)
+        if bits[0] != 0:
+            i += 1
+            continue
+        b = sum(bits[1 + k] << k for k in range(nbits))
+        if parity:
+            p = (sum(bits[1:1 + nbits]) + bits[1 + nbits]) & 1
+            assert p == (0 if parity == "even" else 1), "parity error"
+        assert all(bits[total - stop:]), "stop bit low"
+        out.append((b, i))
+        i = int(i + period * (total - stop + 0.5))
+
+
+# ---- DMX512
+def dmx_decode(levels, period):
+    """Split at BREAKs (>= 22 bit times low, then a MARK-AFTER-BREAK of >= 2 bit times) and
+    decode the 8N2 slots of each packet."""
+    n, i, breaks = len(levels), 0, []
+    while i < n:
+        if levels[i] == 0:
+            j = i
+            while j < n and levels[j] == 0:
+                j += 1
+            if j - i >= 22 * period:
+                k = j
+                while k < n and levels[k] == 1:
+                    k += 1
+                assert k - j >= 2 * period, "MARK AFTER BREAK too short"
+                breaks.append((i, j))
+            i = j
+        else:
+            i += 1
+    packets = []
+    for idx, (_, j) in enumerate(breaks):
+        end = breaks[idx + 1][0] if idx + 1 < len(breaks) else n
+        packets.append([b for b, _ in uart_frames(levels[j:end], period, stop=2,
+                                                  idle_first=False)])
+    return packets
+
+
+# ---- LIN
+def lin_pid(ident):
+    p0 = (ident ^ (ident >> 1) ^ (ident >> 2) ^ (ident >> 4)) & 1
+    p1 = 1 ^ ((ident >> 1) ^ (ident >> 3) ^ (ident >> 4) ^ (ident >> 5)) & 1
+    return ident | (p0 << 6) | (p1 << 7)
+
+
+def lin_checksum(data, pid=None):
+    """Enhanced checksum (LIN 2.x) when pid is given, classic otherwise."""
+    s = pid if pid is not None else 0
+    for b in data:
+        s += b
+        s = (s & 0xFF) + (s >> 8)
+    return ~s & 0xFF
+
+
+def lin_words(ident, data):
+    pid = lin_pid(ident)
+    frame = [0x55, pid] + list(data) + [lin_checksum(data, pid)]
+    return [(frame[0] << 1) | 1] + [b << 1 for b in frame[1:]], frame
+
+
+def lin_decode(levels, period):
+    """Split at BREAKs (>= 11 bit times low) and decode the 8N1 bytes after each."""
+    n, i, breaks = len(levels), 0, []
+    while i < n and levels[i] == 0:
+        i += 1
+    while i < n:
+        if levels[i] == 0:
+            j = i
+            while j < n and levels[j] == 0:
+                j += 1
+            if j - i >= 11 * period:
+                breaks.append((i, j))
+            i = j
+        else:
+            i += 1
+    frames = []
+    for idx, (_, j) in enumerate(breaks):
+        end = breaks[idx + 1][0] if idx + 1 < len(breaks) else n
+        frames.append([b for b, _ in uart_frames(levels[j:end], period, idle_first=False)])
+    return frames
+
+
+# ---- Modbus RTU
+def modbus_crc(data):
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return crc
+
+
+# ---- Wiegand
+def wiegand26(facility, card):
+    bits = [(facility >> (7 - k)) & 1 for k in range(8)] + [(card >> (15 - k)) & 1 for k in range(16)]
+    even = sum(bits[:12]) & 1
+    odd = 1 - (sum(bits[12:]) & 1)
+    return [even] + bits + [odd]
+
+
+def wiegand_words(bits):
+    words = [len(bits) - 1]
+    for i in range(0, len(bits), 16):
+        chunk = bits[i:i + 16] + [0] * (16 - len(bits[i:i + 16]))
+        words.append(sum(b << (15 - k) for k, b in enumerate(chunk)))
+    return words
+
+
+def wiegand_decode(d0, d1):
+    bits, prev0, prev1 = [], 1, 1
+    for a, b in zip(d0, d1):
+        if prev0 == 1 and a == 0:
+            bits.append(0)
+        if prev1 == 1 and b == 0:
+            bits.append(1)
+        prev0, prev1 = a, b
+    return bits
+
+
+def wiegand26_check(bits):
+    assert len(bits) == 26
+    assert sum(bits[:13]) % 2 == 0 and sum(bits[13:]) % 2 == 1, "Wiegand parity"
+    return sum(bits[1 + k] << (7 - k) for k in range(8)), sum(bits[9 + k] << (15 - k) for k in range(16))
+
+
+# ---- DALI
+def dali_decode(levels, half):
+    """Forward frames: start bit then 16 bits, bi-phase (1 = low then high)."""
+    frames, i, n = [], 0, len(levels)
+    while i < n and levels[i] == 0:
+        i += 1
+    while True:
+        while i < n and levels[i] == 1:
+            i += 1
+        if i + 34 * half >= n:
+            return frames
+        bits = []
+        for k in range(17):
+            a = levels[int(i + (2 * k + 0.5) * half)]
+            b = levels[int(i + (2 * k + 1.5) * half)]
+            assert a != b, "DALI code violation"
+            bits.append(b)
+        assert bits[0] == 1, "DALI start bit"
+        frames.append(sum(bits[1 + k] << (15 - k) for k in range(16)))
+        i = int(i + 34 * half)
+
+
+# ---- I2S
+def i2s_decode(bclk, ws, sd):
+    """Philips I2S: sample SD on BCLK rising edges; a word starts one BCLK after WS changes.
+    Returns [(channel, value)] with channel 'L' (WS 0) or 'R' (WS 1)."""
+    out, prev_c, prev_ws, cur, cnt, chan = [], 0, None, 0, None, None
+    for c, w, d in zip(bclk, ws, sd):
+        if prev_c == 0 and c == 1:
+            if cnt is not None:
+                cur = (cur << 1) | d
+                cnt += 1
+                if cnt == 16:
+                    out.append((chan, cur))
+                    cnt = None
+            if prev_ws is not None and w != prev_ws:
+                cnt, cur, chan = 0, 0, "R" if w else "L"
+                cnt = -1                    # the next rising edge carries the MSB
+            prev_ws = w
+            if cnt == -1:
+                cnt = 0
+                continue
+        prev_c = c
+    return out
+
+
+# ---- Quadrature
+QUAD_SEQ = [0b00, 0b01, 0b11, 0b10]          # (B << 1) | A, forward direction
+
+
+def quad_wave(steps, hold):
+    """steps: list of +1 / -1. Returns per-clock (A, B) levels."""
+    s, w = 0, [(0, 0)] * hold
+    for d in steps:
+        s = (s + d) % 4
+        st = QUAD_SEQ[s]
+        w += [(st & 1, st >> 1)] * hold
+    return w
+
+
+def quad_count(states, start=0):
+    pos, cur = 0, start
+    for st in states:
+        d = (QUAD_SEQ.index(st) - QUAD_SEQ.index(cur)) % 4
+        assert d in (1, 3), "illegal quadrature step"
+        pos += 1 if d == 1 else -1
+        cur = st
+    return pos
+
+
+# ---- DShot
+def dshot_frame(throttle, telemetry=0):
+    v = (throttle << 1) | telemetry
+    crc = (v ^ (v >> 4) ^ (v >> 8)) & 0xF
+    return (v << 4) | crc
+
+
+def dshot_decode(levels, tick):
+    """Classify each high pulse: > 9 ticks = 1, else 0; frames split by long low gaps."""
+    frames, bits, i, n = [], [], 0, len(levels)
+    while i < n:
+        if levels[i] == 1:
+            j = i
+            while j < n and levels[j] == 1:
+                j += 1
+            bits.append(1 if (j - i) > 9 * tick else 0)
+            i = j
+            k = i
+            while k < n and levels[k] == 0:
+                k += 1
+            if k - i > 40 * tick or k >= n:
+                frames.append(bits)
+                bits = []
+            i = k
+        else:
+            i += 1
+    out = []
+    for f in frames:
+        assert len(f) == 16, len(f)
+        v = sum(b << (15 - k) for k, b in enumerate(f))
+        assert dshot_frame(v >> 5, (v >> 4) & 1) == v, "DShot CRC"
+        out.append(v)
+    return out
+
+
+# ---- Microwire 93C46 (x16 organisation)
+class EEPROM93C46:
+    """Behavioural 93C46 (64 x 16): READ, EWEN, WRITE; leading zeros before the start bit
+    ignored; SO = dummy 0 then data MSB first during READ."""
+
+    def __init__(self):
+        self.mem = [0xFFFF] * 64
+        self.we = False
+        self.prev_sk, self.prev_cs = 0, 0
+        self.so = 1
+        self.reset()
+
+    def reset(self):
+        self.bits, self.state, self.out = [], "start", []
+
+    def step(self, cs, sk, si):
+        if not cs:
+            self.reset()
+            self.so = 1
+        elif self.prev_sk == 0 and sk == 1:
+            self._rise(si)
+        elif self.prev_sk == 1 and sk == 0 and self.out:
+            self.so = self.out.pop(0)
+        self.prev_sk, self.prev_cs = sk, cs
+
+    def _rise(self, si):
+        if self.state == "start":
+            if si == 1:
+                self.state = "cmd"
+            return
+        if self.state == "cmd":
+            self.bits.append(si)
+            if len(self.bits) == 8:            # 2 opcode + 6 address
+                op, addr = self.bits[0] * 2 + self.bits[1], sum(self.bits[2 + k] << (5 - k) for k in range(6))
+                if op == 0b10:
+                    v = self.mem[addr]
+                    self.out = [0] + [(v >> (15 - k)) & 1 for k in range(16)]
+                    self.state = "read"
+                elif op == 0b00 and addr >> 4 == 0b11:
+                    self.we, self.state = True, "done"
+                elif op == 0b01:
+                    self.addr, self.state, self.bits = addr, "data", []
+                else:
+                    self.state = "done"
+            return
+        if self.state == "data":
+            self.bits.append(si)
+            if len(self.bits) == 16 and self.we:
+                self.mem[self.addr] = sum(b << (15 - k) for k, b in enumerate(self.bits))
+                self.state = "done"
+
+
+def microwire_cmd(op, addr, data=None, start_first=False):
+    """Bytes for microwire.asm: start bit, opcode, address (+ 16 data bits for WRITE, or 17
+    read clocks for READ), padded to whole bytes with leading zeros (ignored by the device)
+    or, with start_first, with trailing clocks (READ: the device just continues reading).
+    Returns (bytes, index of the first bit after the address)."""
+    bits = [1, (op >> 1) & 1, op & 1] + [(addr >> (5 - k)) & 1 for k in range(6)]
+    if data is not None:
+        bits += [(data >> (15 - k)) & 1 for k in range(16)]
+    nread = 17 if op == 0b10 else 0
+    total = len(bits) + nread
+    pad = (-total) % 8
+    if start_first:
+        bits = bits + [0] * (nread + pad)
+        lead = 0
+    else:
+        bits = [0] * pad + bits + [0] * nread
+        lead = pad
+    return [sum(bits[8 * j + k] << (7 - k) for k in range(8)) for j in range(len(bits) // 8)], lead + 9
+
+
+# ---- RC-5 infrared (on ir_tx.asm)
+def rc5_words(addr, cmd, toggle=0, half_cycles=32):
+    """Mark/space words for ir_tx.asm: RC-5 bits are bi-phase, 1 = space then mark
+    (889 us halves = 32 carrier cycles at 36 kHz)."""
+    bits = [1, 1, toggle] + [(addr >> (4 - k)) & 1 for k in range(5)] + [(cmd >> (5 - k)) & 1 for k in range(6)]
+    halves = []
+    for b in bits:
+        halves += [0, 1] if b else [1, 0]
+    while halves and halves[0] == 0:
+        halves.pop(0)
+    runs = []
+    for h in halves:
+        if runs and runs[-1][0] == h:
+            runs[-1][1] += half_cycles
+        else:
+            runs.append([h, half_cycles])
+    return [(m << 15) | (n - 1) for m, n in runs], bits
+
+
+def rc5_decode(durations):
+    """durations from pulse_capture.asm (low, high, ...), receiver output low = mark."""
+    unit = min(durations[:6])
+    halves = []
+    for k, d in enumerate(durations):
+        level = 1 if k % 2 == 0 else 0           # 1 = mark (receiver low)
+        halves += [level] * max(1, round(d / unit))
+    halves = [0] + halves                         # the leading space of the first 1
+    if len(halves) % 2:
+        halves.append(0)
+    bits = []
+    for i in range(0, len(halves) - 1, 2):
+        a, b = halves[i], halves[i + 1]
+        assert a != b, "RC-5 code violation"
+        bits.append(1 if (a, b) == (0, 1) else 0)
+    bits = bits[:14]
+    assert bits[:2] == [1, 1]
+    return sum(bits[3 + k] << (4 - k) for k in range(5)), sum(bits[8 + k] << (5 - k) for k in range(6)), bits[2]

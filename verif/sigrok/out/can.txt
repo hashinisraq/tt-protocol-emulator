@@ -1,0 +1,16 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/can.vcd -P can:can_rx=ui3:nominal_bitrate=500000:sample_point=70 -A can=fields
+can-1: Start of frame
+can-1: Identifier: 291 (0x123)
+can-1: Identifier extension bit: standard frame
+can-1: Reserved bit 0: 0
+can-1: Remote transmission request: data frame
+can-1: Data length code: 4
+can-1: Data byte 0: 0xde
+can-1: Data byte 1: 0xad
+can-1: Data byte 2: 0xbe
+can-1: Data byte 3: 0xef
+can-1: CRC-15 sequence: 0x4e6b
+can-1: CRC delimiter: 1
+can-1: ACK slot: ACK
+can-1: ACK delimiter: 1
+can-1: End of frame

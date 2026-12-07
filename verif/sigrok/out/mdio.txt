@@ -1,0 +1,5 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/mdio.vcd -P mdio:mdc=uo1:mdio=uio1 -A mdio=decode
+mdio-1: READ:  0022 PHYAD: 01 REGAD: 02
+mdio-1: READ:  1622 PHYAD: 01 REGAD: 03
+mdio-1: WRITE: 1140 PHYAD: 01 REGAD: 00
+mdio-1: READ:  1140 PHYAD: 01 REGAD: 00

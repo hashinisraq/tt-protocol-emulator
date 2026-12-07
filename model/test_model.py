@@ -668,6 +668,311 @@ def test_can_arbitration_lost():
     assert frames and frames[0][:3] == (0x100, [0x55], True), frames
 
 
+# ------------------------------------------------------------------ line coder (LINECODE)
+from protocols import (hdlc_frame, hdlc_decode_wave, hdlc_rx_frames,  # noqa: E402
+                       can_parse_destuffed, manchester_frame, manchester_find,
+                       manchester_decode_wave)
+
+USB_LC_TX = dict(clkdiv_int=2, clkdiv_frac=128, out_base=5, set_base=5, set_count=2,
+                 out_shr=1, autopull=1, pull_thresh=8, linecode=2, stuff_n=6, lc_diff=1)
+USB_LC_RX = dict(clkdiv_int=2, clkdiv_frac=128, in_base=0, in_shr=1, autopush=1,
+                 push_thresh=8, linecode=2, stuff_n=6)
+
+
+def loop_run(chip, feeds, cycles, loop=lambda uo: (uo & 1), rx_engines=(1,)):
+    """Run with uo[0] looped back to ui[3] (engine pin 0); feeds: {eng: [(cycle, word)]}."""
+    pend = {e: list(ws) for e, ws in feeds.items()}
+    rx = {e: [] for e in rx_engines}
+    levels = []
+    for cyc in range(cycles):
+        uo, _, _ = chip.outputs()
+        levels.append(uo)
+        for e, ws in pend.items():
+            while ws and ws[0][0] <= cyc and len(chip.eng[e].txf) < 4:
+                chip.host(WR_TXF, e, 0, ws.pop(0)[1])
+        chip.step(ui_in=loop(uo) << 3)
+        for e in rx_engines:
+            while chip.eng[e].rxf:
+                rx[e].append(chip.host(RD_RXF, e))
+    return levels, rx
+
+
+def test_usb_lc_tx_and_rx():
+    chip = Chip()
+    chip.load(0, prog("usb_ls_tx_lc.asm"), **USB_LC_TX)
+    chip.load(1, prog("usb_ls_rx.asm"), **USB_LC_RX)
+    chip.enable(0b0011, restart=0b0011)
+    data = [0x01, 0xFF, 0xFF, 0x00, 0x7E, 0x3F, 0xFC]        # long 1-runs: stuffing
+    pkts = [usb_packet(0x3, data), usb_packet(0x2)]
+    feed = [(0, b) for b in pkts[0]] + [(3000, b) for b in pkts[1]]
+    levels, rx = loop_run(chip, {0: feed}, 4600)
+    got = usb_ls_decode([(v & 1, (v >> 1) & 1) for v in levels[10:]], cpb=20)
+    assert [p for p, _ in got] == [pkts[0][1:], pkts[1][1:]], got   # independent decoder
+    assert all(1.5 <= eop <= 2.5 for _, eop in got), got
+    w = rx[1]
+    assert w[0] == 0xFFFF
+    split, cur = [], []
+    for x in w[1:]:
+        if x == 0xFFFF:
+            split.append(cur)
+            cur = []
+        else:
+            cur.append(x >> 8)
+    assert split == [pkts[0], pkts[1]], split                    # SYNC included
+    assert len(prog("usb_ls_tx_lc.asm").words) < len(prog("usb_ls_tx.asm").words)
+
+
+HDLC_TX = dict(clkdiv_int=2, out_base=5, set_base=5, set_count=1, out_shr=1, autopull=1,
+               pull_thresh=8, linecode=1, stuff_n=5)
+HDLC_RX = dict(clkdiv_int=2, in_base=0, in_shr=1, autopush=1, push_thresh=8, linecode=1,
+               stuff_n=5)
+
+
+def test_hdlc_tx_rx():
+    chip = Chip()
+    chip.load(0, prog("hdlc_tx.asm"), **HDLC_TX)
+    chip.load(1, prog("hdlc_rx.asm"), **HDLC_RX)
+    chip.enable(0b0011, restart=0b0011)
+    f1 = hdlc_frame([0xFF, 0x03, 0x7E, 0xFF, 0x00, 0x7D])   # flag and 1-runs in the data
+    f2 = hdlc_frame([0x01, 0x13, 0xF8])
+    feed = [(0, b) for b in f1] + [(1500, b) for b in f2]
+    levels, rx = loop_run(chip, {0: feed}, 3200)
+    wave = [v & 1 for v in levels]
+    assert hdlc_decode_wave(wave, 16) == [f1, f2]               # independent decoder
+    assert hdlc_rx_frames(rx[1]) == [f1, f2], rx[1]
+
+
+def test_can_rx_destuffed():
+    chip = Chip()
+    chip.load(0, prog("can_tx.asm"), **CAN_TX_CFG)
+    chip.load(1, prog("can_rx_lc.asm"), clkdiv_int=6, in_base=0, in_shr=1, autopush=1,
+              push_thresh=8, linecode=1, stuff_n=5, stuff_any=1)
+    chip.enable(0b0011, restart=0b0011)
+    node = CANNode(60, ack=True, bus_at_start=0)
+    words, _ = can_tx_words(0x0F0, [0x00, 0x00, 0xFF, 0xFF, 0x55])   # stuffing-heavy
+    from collections import deque
+    pending, rx, delay = list(words), [], deque([1] * 3)
+    for _ in range(9000):
+        uo, _, _ = chip.outputs()
+        bus = (uo & 1) & node.drive
+        node.step(bus)
+        delay.append(bus)
+        rxd = delay.popleft()
+        if pending and len(chip.eng[0].txf) < 4:
+            chip.host(WR_TXF, 0, 0, pending.pop(0))
+        chip.step(ui_in=rxd << 3)
+        while chip.eng[1].rxf:
+            rx.append(chip.host(RD_RXF, 1))
+        while chip.eng[0].rxf:
+            chip.host(RD_RXF, 0)
+    assert rx[0] == 0xFFFF and rx.count(0xFFFF) == 2, [hex(w) for w in rx]
+    body = rx[1:rx.index(0xFFFF, 1)]
+    bits = [(w >> (8 + k)) & 1 for w in body for k in range(8)]
+    assert can_parse_destuffed(bits) == (0x0F0, [0x00, 0x00, 0xFF, 0xFF, 0x55], True)
+
+
+def test_manchester_lc_tx():
+    chip = Chip()
+    chip.load(0, prog("manchester_tx_lc.asm"), out_base=5, out_shr=1, autopull=1,
+              pull_thresh=8, linecode=3)
+    chip.enable(0b0001, restart=0b0001)
+    payload = [0xA7, 0x00, 0xFF, 0x3C]
+    feed = [(0, b) for b in manchester_frame(payload)]
+    levels, _ = loop_run(chip, {0: feed}, 600, rx_engines=())
+    bits = manchester_decode_wave([v & 1 for v in levels], 2)   # 2 clocks per half bit
+    assert manchester_find(bits, nbytes=len(payload)) == payload
+
+
+def test_linecode_rx_errors_restart_program():
+    """A stuff error drops the partial byte, sets IRQ and jumps to WRAP_BOTTOM."""
+    chip = Chip()
+    chip.load(1, prog("hdlc_rx.asm"), **HDLC_RX)
+    chip.enable(0b0010, restart=0b0010)
+    wave = [1] * 40 + [0] * 16 + [1] * 16 * 12                 # a 0, then 12 ones
+    rx = []
+    for lvl in wave:
+        chip.step(ui_in=lvl << 3)
+        while chip.eng[1].rxf:
+            rx.append(chip.host(RD_RXF, 1))
+    assert chip.eng[1].irq and rx == [0xFFFF, 0xFFFF], rx
+
+
+# ------------------------------------------------------------------ Phase 3 protocols
+import protocols as P  # noqa: E402
+
+
+def tx_run(chip, eng, words, cycles, ui=lambda outs: (0, 0), at=None):
+    """Feed words into one engine (optionally [(cycle, word)]), record uo every clock."""
+    feed = list(at) if at is not None else [(0, w) for w in words]
+    levels = []
+    for cyc in range(cycles):
+        while feed and feed[0][0] <= cyc and len(chip.eng[eng].txf) < 4:
+            chip.host(WR_TXF, eng, 0, feed.pop(0)[1])
+        ui_in, uio_in = ui(chip.outputs())
+        uo, _, _ = chip.step(ui_in, uio_in)
+        levels.append(uo)
+    return levels
+
+
+def new_chip(eng, name, **cfg):
+    chip = Chip()
+    chip.load(eng, prog(name), **cfg)
+    chip.enable(1 << eng, restart=1 << eng)
+    return chip
+
+
+def bit(levels, k):
+    return [(v >> k) & 1 for v in levels]
+
+
+def test_dmx512():
+    chip = new_chip(0, "dmx512_tx.asm", clkdiv_int=1, out_base=5, out_count=1, set_base=5,
+                    set_count=1, out_shr=1)
+    p1, p2 = [0, 10, 20, 255, 0x55, 0xAA], [0, 1, 2]
+    lv = tx_run(chip, 0, None, 1800, at=[(0, b) for b in p1] + [(1200, b) for b in p2])
+    assert P.dmx_decode(bit(lv, 0), 4) == [p1, p2]
+
+
+def test_lin_master():
+    chip = new_chip(0, "lin_master.asm", clkdiv_int=1, out_base=5, out_count=1, set_base=5,
+                    set_count=1, out_shr=1)
+    w1, f1 = P.lin_words(0x10, [0x55, 0x93, 0xE5])
+    w2, f2 = P.lin_words(0x3C, [0x01, 0x02])
+    lv = tx_run(chip, 0, None, 2200, at=[(0, w) for w in w1] + [(1100, w) for w in w2])
+    assert P.lin_decode(bit(lv, 0), 8) == [f1, f2]
+
+
+def test_midi_on_uart_tx():
+    chip = new_chip(0, "uart_tx.asm", clkdiv_int=1, out_base=5, out_count=1, side_base=5,
+                    out_shr=1)
+    msgs = [0x90, 0x3C, 0x7F, 0x80, 0x3C, 0x00]                 # note on / note off
+    lv = tx_run(chip, 0, msgs, 700)
+    assert [b for b, _ in P.uart_frames(bit(lv, 0), 8)] == msgs
+
+
+MODBUS_CFG = dict(clkdiv_int=1, out_base=5, out_count=1, set_base=5, set_count=1, out_shr=1, crc_poly=0x8005,
+                  crc_init=0xFFFF, crc_width=16)
+
+
+def test_modbus_rtu_crc_appended():
+    chip = new_chip(0, "modbus_rtu_tx.asm", **MODBUS_CFG)
+    f1, f2 = [0x01, 0x03, 0x00, 0x00, 0x00, 0x0A], [0x11, 0x06, 0x00, 0x01, 0x00, 0x03]
+    lv = tx_run(chip, 0, None, 2600, at=[(0, b) for b in f1] + [(1400, b) for b in f2])
+    got = [b for b, _ in P.uart_frames(bit(lv, 0), 8, stop=2)]
+    c1, c2 = P.modbus_crc(f1), P.modbus_crc(f2)
+    assert got == f1 + [c1 & 0xFF, c1 >> 8] + f2 + [c2 & 0xFF, c2 >> 8], [hex(b) for b in got]
+    assert (c1 & 0xFF, c1 >> 8) == (0xC5, 0xCD)                   # spec example
+
+
+def test_wiegand26():
+    chip = new_chip(0, "wiegand_tx.asm", clkdiv_int=1, set_base=5, set_count=2, autopull=1,
+                    pull_thresh=16)
+    bits = P.wiegand26(123, 45678)
+    lv = tx_run(chip, 0, P.wiegand_words(bits), 26 * 210 + 200)
+    got = P.wiegand_decode(bit(lv, 0), bit(lv, 1))
+    assert P.wiegand26_check(got) == (123, 45678)
+
+
+def test_dali_forward_frame():
+    chip = new_chip(0, "dali_tx.asm", clkdiv_int=1, out_base=5, out_count=1, set_base=5,
+                    set_count=1, linecode=3)
+    lv = tx_run(chip, 0, [0xFF90, 0x0105], 1000)
+    assert P.dali_decode(bit(lv, 0), 8) == [0xFF90, 0x0105]
+
+
+def test_i2s_stereo():
+    chip = new_chip(0, "i2s_tx.asm", out_base=5, out_count=1, side_base=6, autopull=1,
+                    pull_thresh=16)
+    samples = [0x1234, 0xABCD, 0x8001, 0x7FFE, 0x0F0F, 0xF0F0]    # R, L, R, L, ...
+    # a receiver locks on the first WS edge, so the host starts with one dummy word
+    lv = tx_run(chip, 0, [0] + samples + [0, 0], 360)
+    got = P.i2s_decode(bit(lv, 1), bit(lv, 2), bit(lv, 0))
+    want = [("L" if i % 2 == 0 else "R", s) for i, s in enumerate(samples)]
+    assert got[:6] == want, got
+
+
+def test_quadrature_decoder():
+    chip = new_chip(0, "quadrature.asm", in_base=0)
+    steps = [1] * 9 + [-1] * 4 + [1, -1, 1, 1] + [-1] * 7
+    wave = iter(P.quad_wave(steps, hold=14))
+    rx = []
+    for _ in range(len(steps) * 14 + 60):
+        a, b = next(wave, (None, None)) if True else (0, 0)
+        if a is None:
+            a, b = last
+        last = (a, b)
+        chip.step(ui_in=(a | (b << 1)) << 3)
+        while chip.eng[0].rxf:
+            rx.append(chip.host(RD_RXF, 0) & 3)
+    assert len(rx) == len(steps) and P.quad_count(rx) == sum(steps)
+
+
+def test_pwm_servo():
+    chip = new_chip(0, "pwm.asm", set_base=5, set_count=1)
+    periods = [(30, 70), (100, 20), (5, 5)]
+    words = [w for h, l in periods for w in (h - 2, l - 6)]
+    lv = bit(tx_run(chip, 0, words, 400), 0)
+    runs, cur, n = [], lv[0], 0
+    for v in lv:
+        if v == cur:
+            n += 1
+        else:
+            runs.append((cur, n))
+            cur, n = v, 1
+    highs = [n for v, n in runs if v == 1]
+    lows = [n for v, n in runs[1:] if v == 0]
+    assert highs[:3] == [h for h, _ in periods], highs
+    assert lows[:2] == [l for _, l in periods[:2]], lows
+
+
+def test_dshot600():
+    chip = new_chip(0, "dshot.asm", set_base=5, set_count=1, autopull=1, pull_thresh=16)
+    frames = [P.dshot_frame(1046), P.dshot_frame(48, 1), P.dshot_frame(2047)]
+    lv = tx_run(chip, 0, None, 1200, at=[(0, frames[0]), (300, frames[1]), (700, frames[2])])
+    assert P.dshot_decode(bit(lv, 0), 1) == frames
+
+
+def test_microwire_93c46():
+    chip = new_chip(0, "microwire.asm", clkdiv_int=2, side_base=6, out_base=7, out_count=1,
+                    in_base=0, set_base=8, set_count=1)
+    ee = P.EEPROM93C46()
+    ewen, _ = P.microwire_cmd(0b00, 0b110000)
+    wr, _ = P.microwire_cmd(0b01, 5, 0xBEEF)
+    rd, cmdlen = P.microwire_cmd(0b10, 5, start_first=True)     # READ: start bit first
+    words = []
+    for cmd in (ewen, wr, rd):
+        words += [(b << 8) | (1 if i == len(cmd) - 1 else 0) for i, b in enumerate(cmd)]
+    rx = []
+    pend = list(words)
+    for _ in range(3000):
+        uo, _, _ = chip.outputs()
+        ee.step((uo >> 3) & 1, (uo >> 1) & 1, (uo >> 2) & 1)        # CS, SK, SI
+        if pend and len(chip.eng[0].txf) < 4:
+            chip.host(WR_TXF, 0, 0, pend.pop(0))
+        chip.step(ui_in=ee.so << 3)
+        while chip.eng[0].rxf:
+            rx.append(chip.host(RD_RXF, 0) & 0xFF)
+    assert ee.mem[5] == 0xBEEF
+    rbits = [(b >> (7 - k)) & 1 for b in rx[-len(rd):] for k in range(8)]
+    assert rbits[cmdlen] == 0                                     # dummy 0
+    assert sum(rbits[cmdlen + 1 + k] << (15 - k) for k in range(16)) == 0xBEEF
+
+
+def test_rc5_on_ir_tx():
+    """RC-5 (36 kHz, bi-phase) on the NEC transmitter program: only host data changes."""
+    chip = Chip()
+    chip.load(0, prog("ir_tx.asm"), clkdiv_int=2, set_base=5, set_count=1, out_shr=1)
+    chip.load(1, prog("pulse_capture.asm"), clkdiv_int=4, in_base=0, jmp_pin=0)
+    chip.enable(0b0011, restart=0b0011)
+    irr = IRReceiver(window=40)
+    words, bits = P.rc5_words(0x05, 0x35, toggle=1)
+
+    def dev(outs):
+        return irr.step(outs[0] & 1) << 3, 0
+    rx, _ = run_chip(chip, 30000, dev, [(0, w) for w in words], rx_engines=(1,))
+    assert P.rc5_decode(rx[1]) == (0x05, 0x35, 1)
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

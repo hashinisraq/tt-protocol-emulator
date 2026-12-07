@@ -80,4 +80,8 @@ module pe_host_spi (
     end
   end
 
+`ifdef FORMAL
+`include "fv_host_spi_props.vh"
+`endif
+
 endmodule

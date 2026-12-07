@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Protocol Emulator Playground</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --text:#e6e9ef; --muted:#8b93a7;
+          --accent:#5ec4ff; --hi:#7ee787; --oe:#f0b35a; --err:#ff7b72; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f6f7f9; --panel:#ffffff; --line:#d9dde5; --text:#1b1f27; --muted:#5d6577;
+            --accent:#0b6bcb; --hi:#1a7f37; --oe:#b35900; --err:#cf222e; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui, sans-serif; }
+  header { padding:18px 22px 6px; }
+  header h1 { margin:0; font-size:20px; font-weight:600; }
+  header p { margin:4px 0 0; color:var(--muted); max-width:900px; }
+  main { display:grid; grid-template-columns:minmax(320px, 430px) 1fr; gap:14px; padding:14px 22px 22px; }
+  @media (max-width:900px) { main { grid-template-columns:1fr; } }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  label { display:block; color:var(--muted); font-size:12px; margin:10px 0 4px; }
+  select, input, textarea, button { font:inherit; color:var(--text); background:var(--bg);
+          border:1px solid var(--line); border-radius:6px; padding:6px 8px; width:100%; }
+  textarea { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12.5px; resize:vertical; }
+  #src { height:300px; } #cfg { height:96px; }
+  .row { display:flex; gap:8px; align-items:center; } .row > * { flex:1; }
+  .row label.inline { display:flex; gap:6px; align-items:center; margin:0; color:var(--text); font-size:13px; }
+  .row label.inline input { width:auto; }
+  button { background:var(--accent); color:#0b0d12; border:none; font-weight:600; cursor:pointer; padding:9px; }
+  button.secondary { background:transparent; color:var(--text); border:1px solid var(--line); }
+  #note { color:var(--muted); font-size:13px; margin:8px 0 0; }
+  #msg { margin-top:8px; font-size:13px; white-space:pre-wrap; } #msg.err { color:var(--err); }
+  #wave { width:100%; display:block; background:var(--bg); border-radius:6px; }
+  .stats { display:flex; flex-wrap:wrap; gap:18px; color:var(--muted); font-size:12.5px; margin:8px 2px; }
+  .stats b { color:var(--text); font-weight:600; }
+  pre { margin:0; font:12px/1.45 ui-monospace, Menlo, monospace; color:var(--muted); white-space:pre-wrap; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:12px; }
+  @media (max-width:700px) { .grid2 { grid-template-columns:1fr; } }
+  h2 { font-size:13px; margin:0 0 6px; color:var(--muted); font-weight:600; text-transform:none; }
+  .zoom { display:flex; gap:8px; align-items:center; color:var(--muted); font-size:12.5px; }
+  .zoom input { width:180px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Protocol Emulator Playground</h1>
+  <p>Write a protocol as a program, run it on the cycle-exact model of the chip, and see the
+  pins. The simulator here is a JavaScript port of the golden model that the RTL is checked
+  against every clock (cross-checked clock by clock against it). Pick an example or write a
+  protocol nobody planned for.</p>
+</header>
+<main>
+  <section class="panel">
+    <label for="preset">Example</label>
+    <select id="preset"></select>
+    <div id="note"></div>
+    <label for="src">Program (engine 0, up to 32 instructions)</label>
+    <textarea id="src" spellcheck="false"></textarea>
+    <label for="cfg">Config (JSON: clkdiv_int, out_base, set_base, side_base, in_base, linecode, ... ; pin 5 = uo0)</label>
+    <textarea id="cfg" spellcheck="false"></textarea>
+    <label for="tx">TX FIFO words (comma separated, hex or decimal; fed as space frees up)</label>
+    <input id="tx">
+    <div class="row" style="margin-top:10px">
+      <div><label for="cycles" style="margin-top:0">Clock cycles</label><input id="cycles" type="number" min="10" max="200000"></div>
+      <label class="inline"><input id="loop" type="checkbox"> loop uo0 to ui3</label>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button id="run">Run</button>
+      <button id="share" class="secondary">Copy program</button>
+    </div>
+    <div id="msg"></div>
+  </section>
+  <section class="panel">
+    <div class="zoom"><span>Zoom</span><input id="zoom" type="range" min="1" max="12" value="4"><span id="zl"></span></div>
+    <canvas id="wave" height="300"></canvas>
+    <div class="stats" id="stats"></div>
+    <div class="grid2">
+      <div><h2>RX FIFO words (read by the host)</h2><pre id="rx">-</pre></div>
+      <div><h2>Assembled program</h2><pre id="lst">-</pre></div>
+    </div>
+  </section>
+</main>
+<script src="emu.js"></script>
+<script src="presets.js"></script>
+<script>
+(function () {
+  const P = window.ProtoEmu, $ = id => document.getElementById(id);
+  let trace = null;
+  const sel = $("preset");
+  PRESETS.forEach((p, i) => { const o = document.createElement("option"); o.value = i; o.textContent = p.name; sel.appendChild(o); });
+  function loadPreset(i) {
+    const p = PRESETS[i];
+    $("src").value = p.src; $("cfg").value = JSON.stringify(p.cfg, null, 1).replace(/\n\s*/g, " ");
+    $("tx").value = p.tx; $("cycles").value = p.cycles; $("loop").checked = !!p.loop;
+    $("note").textContent = p.note || "";
+    run();
+  }
+  sel.addEventListener("change", () => loadPreset(+sel.value));
+  const hex = (v, n) => "0x" + v.toString(16).toUpperCase().padStart(n, "0");
+  function parseWords(s) {
+    return s.split(/[\s,]+/).filter(x => x).map(t => {
+      const v = /^0x/i.test(t) ? parseInt(t, 16) : /^0b/i.test(t) ? parseInt(t.slice(2), 2) : parseInt(t, 10);
+      if (isNaN(v) || v < 0 || v > 0xFFFF) throw new Error("bad TX word '" + t + "'");
+      return v;
+    });
+  }
+  function run() {
+    const msg = $("msg"); msg.className = ""; msg.textContent = "";
+    let prog, cfg, words, cycles = Math.max(10, Math.min(200000, +$("cycles").value || 500));
+    try {
+      prog = P.assemble($("src").value);
+      cfg = JSON.parse($("cfg").value || "{}");
+      words = parseWords($("tx").value);
+    } catch (e) { msg.className = "err"; msg.textContent = e.message; return; }
+    const chip = new P.Chip(3);
+    try { chip.load(0, prog, cfg); } catch (e) { msg.className = "err"; msg.textContent = e.message; return; }
+    chip.enable(1, 1);
+    const loop = $("loop").checked, rows = [], rx = [];
+    let k = 0, uo = 0, stalls = 0;
+    for (let c = 0; c < cycles; c++) {
+      while (k < words.length && chip.txPush(0, words[k])) k++;
+      const out = chip.step(loop ? (uo & 1) << 3 : 0, 0);
+      uo = out[0];
+      rows.push(out);
+      let v; while ((v = chip.rxPop(0)) !== null) rx.push(v);
+    }
+    trace = { rows, cycles };
+    const e = chip.eng[0];
+    $("stats").innerHTML = `<span>instructions <b>${prog.words.length}</b>/32</span>
+      <span>wrap <b>${prog.wrap_bottom}..${prog.wrap_top}</b></span><span>PC <b>${e.pc}</b></span>
+      <span>X <b>${hex(e.x, 4)}</b></span><span>Y <b>${hex(e.y, 4)}</b></span>
+      <span>TX words used <b>${k}</b>/${words.length}</span><span>IRQ <b>${e.irq ? 1 : 0}</b></span>`;
+    $("rx").textContent = rx.length ? rx.map(v => hex(v, 4)).join("  ") : "(none)";
+    $("lst").textContent = prog.words.map((w, i) => String(i).padStart(2, "0") + ": " + hex(w, 4)).join("\n");
+    draw();
+  }
+  function draw() {
+    if (!trace) return;
+    const cv = $("wave"), css = getComputedStyle(document.documentElement);
+    const col = n => css.getPropertyValue(n).trim();
+    const sig = [];
+    for (let b = 0; b < 7; b++) sig.push(["uo" + b, r => (r[0] >> b) & 1]);
+    for (let b = 0; b < 8; b++) sig.push(["uio" + b, r => (r[1] >> b) & 1, r => (r[2] >> b) & 1]);
+    const used = sig.filter(s => trace.rows.some(r => s[1](r) || (s[2] && s[2](r))));
+    const show = used.length ? used : sig.slice(0, 3);
+    const zoom = +$("zoom").value, lane = 34, left = 54;
+    const w = Math.max(cv.parentElement.clientWidth - 24, 300);
+    const dpr = window.devicePixelRatio || 1;
+    cv.style.width = w + "px"; cv.style.height = (show.length * lane + 26) + "px";
+    cv.width = w * dpr; cv.height = (show.length * lane + 26) * dpr;
+    const g = cv.getContext("2d"); g.scale(dpr, dpr);
+    g.clearRect(0, 0, w, show.length * lane + 26);
+    const n = trace.rows.length, px = zoom / 4, span = Math.min(n, Math.floor((w - left - 6) / px));
+    $("zl").textContent = `${span} of ${n} cycles shown`;
+    g.font = "12px ui-monospace, Menlo, monospace";
+    g.strokeStyle = col("--line"); g.lineWidth = 1;
+    const step = Math.pow(10, Math.ceil(Math.log10(span / 8)));
+    g.fillStyle = col("--muted");
+    for (let c = 0; c <= span; c += step) {
+      const x = left + c * px;
+      g.beginPath(); g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, show.length * lane); g.stroke();
+      g.fillText(String(c), x + 2, show.length * lane + 16);
+    }
+    show.forEach((s, i) => {
+      const y0 = i * lane + 8, hgt = lane - 16;
+      g.fillStyle = col("--text"); g.fillText(s[0], 6, y0 + hgt / 2 + 4);
+      if (s[2]) {                                   // output enable shading for uio pins
+        g.fillStyle = col("--oe"); g.globalAlpha = 0.18;
+        for (let c = 0; c < span; c++) if (s[2](trace.rows[c])) g.fillRect(left + c * px, y0 - 3, px + 0.5, hgt + 6);
+        g.globalAlpha = 1;
+      }
+      g.strokeStyle = col("--hi"); g.lineWidth = 1.6; g.beginPath();
+      let prev = null;
+      for (let c = 0; c < span; c++) {
+        const v = s[1](trace.rows[c]), x = left + c * px, y = v ? y0 : y0 + hgt;
+        if (prev === null) g.moveTo(x, y); else if (prev !== v) g.lineTo(x, y);
+        g.lineTo(x + px, y); prev = v;
+      }
+      g.stroke();
+    });
+  }
+  $("run").addEventListener("click", run);
+  $("zoom").addEventListener("input", draw);
+  window.addEventListener("resize", draw);
+  $("share").addEventListener("click", () => {
+    const t = $("src").value + "\n; config: " + $("cfg").value + "\n; tx: " + $("tx").value + "\n";
+    if (navigator.clipboard) navigator.clipboard.writeText(t).then(() => { $("msg").textContent = "Program copied."; },
+      () => { $("msg").textContent = "Copy failed; select the text instead."; });
+  });
+  loadPreset(1);
+})();
+</script>
+</body>
+</html>

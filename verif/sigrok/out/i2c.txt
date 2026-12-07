@@ -1,0 +1,27 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/i2c.vcd -P i2c:scl=uio1:sda=uio0 -A i2c=start:repeat-start:stop:ack:nack:address-read:address-write:data-read:data-write
+i2c-1: Start
+i2c-1: Write
+i2c-1: Address write: 50
+i2c-1: ACK
+i2c-1: Data write: 10
+i2c-1: ACK
+i2c-1: Data write: AB
+i2c-1: ACK
+i2c-1: Data write: CD
+i2c-1: ACK
+i2c-1: Stop
+i2c-1: Start
+i2c-1: Write
+i2c-1: Address write: 50
+i2c-1: ACK
+i2c-1: Data write: 10
+i2c-1: ACK
+i2c-1: Start repeat
+i2c-1: Read
+i2c-1: Address read: 50
+i2c-1: ACK
+i2c-1: Data read: AB
+i2c-1: ACK
+i2c-1: Data read: CD
+i2c-1: NACK
+i2c-1: Stop

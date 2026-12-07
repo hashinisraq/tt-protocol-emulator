@@ -25,7 +25,7 @@ CFG_FIELDS = {
     "wrap_bottom": (6, 0, 5), "wrap_top": (6, 5, 5),
     "crc_poly": (7, 0, 16), "crc_init": (8, 0, 16),
     "crc_width": (9, 0, 5), "crc_reflect": (9, 5, 1), "crc_snoop_in": (9, 6, 1),
-    "linecode": (10, 0, 2), "stuff_n": (10, 2, 4),
+    "linecode": (10, 0, 2), "stuff_n": (10, 2, 4), "stuff_any": (10, 6, 1), "lc_diff": (10, 7, 1),
 }
 N_CFG_REGS = 11
 IMEM_WORDS = 32

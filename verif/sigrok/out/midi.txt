@@ -1,0 +1,3 @@
+sigrok-cli -I vcd -i /home/claude/protoemu/verif/sigrok/out/midi.vcd -P uart:tx=uo0:baudrate=31250,midi -A midi=text-verbose
+midi-1: Channel 1: note on (note = 60 'C4', velocity = 127)
+midi-1: Channel 1: note off (note = 60 'C4', velocity = 0)
