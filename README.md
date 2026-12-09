@@ -189,6 +189,10 @@ verif/coverage/run_coverage.sh           # needs verilator
 python3 verif/mutation/mutate.py -j 2    # long
 python3 verif/sigrok/run_sigrok.py       # needs sigrok-cli
 
+# regression baseline: golden manifest of all assembled programs, then the whole local suite
+python3 -I verif/golden/check_golden.py  # 44 programs, 540 words, see verif/baseline/BASELINE.md
+bash verif/baseline/run_baseline.sh      # COVERAGE=1 SIGROK=1 for the slow parts
+
 # assemble a program
 python3 model/asm.py programs/uart_tx.asm
 ```
