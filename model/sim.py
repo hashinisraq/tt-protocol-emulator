@@ -21,6 +21,11 @@ Timing rules modelled here (RTL must follow):
         (a TX FIFO push can use the slot freed by an engine PULL in the same cycle);
       - EXEC/STEP run inside that clock cycle, with pre-edge pins and flags
         (only legal while the engine is disabled).
+  * Global register block (WR_GLB / RD_GLB, docs/isa.md section 9):
+      - host flag writes (FLAGS W1S / W1C) apply BEFORE the engines' flag writes of the
+        same cycle, so an engine write to the same flag wins;
+      - ERR is sticky, write-one-to-clear; an error event in the same cycle as the clear wins;
+      - a noblock PUSH drop is not reported when the engine is restarted in that cycle.
 """
 from collections import deque
 
@@ -30,6 +35,18 @@ FIFO_DEPTH = 4
 
 # Host commands (spec section 9)
 WR_IMEM, WR_CFG, WR_TXF, RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG = range(1, 10)
+WR_GLB, RD_GLB = 10, 11                       # global register block; 12..15 are invalid
+ENGINE_CMDS = (WR_IMEM, WR_CFG, WR_TXF, RD_RXF, EXEC, STEP, RD_DBG)
+
+# Global register addresses (WR_GLB / RD_GLB, addr[3:0])
+G_TS, G_TS_DIV, G_FLAGS_SET, G_FLAGS_CLR, G_ERR, G_PIN_CONFLICT, G_IRQ, G_IRQ_CFG, \
+    G_TX_LEVEL, G_RX_LEVEL = range(10)
+G_READ_ONLY = (G_TS, G_TX_LEVEL, G_RX_LEVEL)              # writes are BAD_CMD
+# ERR bits (engines 0..2 only)
+ERR_TXF_OVF, ERR_SPI_ABORT, ERR_RXF_UDF, ERR_BAD_CMD, ERR_PUSH_DROP = 0, 3, 4, 7, 8
+ERR_CONFLICT_ANY, ERR_PIN_DENIED = 11, 12
+ERR_W1C_MASK = 0x77FF                                     # bits 14:12, 10:0 (11 is read-only)
+ERR_ENGINES = 3
 
 # Config fields: name -> (register, lsb, width)   (spec section 7)
 CFG_FIELDS = {
@@ -340,6 +357,8 @@ class Engine:
                     self.rxf.append(self.isr)
                 elif blk:
                     return True, None
+                else:
+                    chip.err_event(ERR_PUSH_DROP, self.idx)       # noblock + full: dropped
                 self.isr, self.isr_cnt = 0, 0
             return False, None
 
@@ -479,6 +498,10 @@ class Chip:
         self.oe_own = [[False] * NPINS for _ in range(n_engines)]
         self.ncycle = 0
         self.last_read = 0
+        self.err = 0                 # ERR register (sticky, W1C)
+        self.err_pending = 0         # error events of the current cycle, applied at the edge
+        self.host_flag_op = None     # (addr, data) of a host FLAGS write in the current cycle
+        self.in_cycle = False
 
     # ---------- pins ----------
     def pin_in(self, i):
@@ -513,6 +536,26 @@ class Chip:
         uio_oe = sum(oe[12 + k] << k for k in range(8))
         return uo, uio_out, uio_oe
 
+    def err_event(self, base, eng=None):
+        """Record an error event of this cycle (engine events only for engines 0..2)."""
+        if eng is None:
+            self.err_pending |= 1 << base
+        elif eng < ERR_ENGINES:
+            self.err_pending |= 1 << (base + eng)
+
+    def err_commit(self):
+        self.err |= self.err_pending
+        self.err_pending = 0
+
+    def err_any(self):
+        return int(bool(self.err & 0x7FFF))
+
+    def levels(self, which):
+        v = 0
+        for i, e in enumerate(self.eng[:4]):
+            v |= min(len(e.txf if which == "tx" else e.rxf), 7) << (4 * i)
+        return v
+
     def flag_write(self, idx, v):
         if v:
             self.flags_d |= 1 << idx
@@ -520,7 +563,7 @@ class Chip:
             self.flags_d &= ~(1 << idx)
 
     # ---------- clock ----------
-    def step(self, ui_in=0, uio_in=0):
+    def step(self, ui_in=0, uio_in=0, commit=True):
         val, _ = self.resolved()
         raw = [0] * NPINS
         for k in range(5):
@@ -530,63 +573,127 @@ class Chip:
         for k in range(8):
             raw[12 + k] = (uio_in >> k) & 1
         self.flags_d = self.flags_q
+        if self.host_flag_op is not None:             # host first, then engines 0..N-1
+            a, v = self.host_flag_op
+            self.flags_d = (self.flags_d | v) if a == G_FLAGS_SET else (self.flags_d & ~v)
+            self.flags_d &= 0xFF
+            self.host_flag_op = None
         for e in self.eng:
             e.clock()
         self.flags_q = self.flags_d
         self.sync2, self.sync1 = self.sync1, raw
         self.ncycle += 1
+        if commit:
+            self.err_commit()
         return self.outputs()
 
     # ---------- canonical cycle: one host transaction + one clock edge ----------
-    READ_CMDS = (RD_RXF, RD_STATUS, RD_DBG)
-    PRE_CMDS = (RD_RXF, RD_STATUS, RD_DBG, EXEC, STEP)   # applied before the edge
+    READ_CMDS = (RD_RXF, RD_STATUS, RD_DBG, RD_GLB)
+    PRE_CMDS = (RD_RXF, RD_STATUS, RD_DBG, RD_GLB, EXEC, STEP)   # applied before the edge
 
-    def cycle(self, ui_in=0, uio_in=0, op=None):
-        """One clock cycle with an optional host op (cmd, eng, addr, data).
-        Returns (outputs, read_data). This ordering is what the RTL implements."""
+    def cycle(self, ui_in=0, uio_in=0, op=None, spi_abort=False):
+        """One clock cycle with an optional host op (cmd, eng, addr, data) and an optional
+        SPI abort pulse from the host port. Returns (outputs, read_data).
+        This ordering is what the RTL implements."""
         rdata = None
+        self.in_cycle = True
+        if op is not None and op[0] == WR_GLB and op[2] & 15 in (G_FLAGS_SET, G_FLAGS_CLR):
+            self.host_flag_op = (op[2] & 15, op[3] & 0xFF)       # applied before the engines
         if op is not None and op[0] in self.PRE_CMDS:
             rdata = self.host(*op)
-        self.step(ui_in, uio_in)
+        self.step(ui_in, uio_in, commit=False)
         if op is not None and op[0] not in self.PRE_CMDS:
-            self.host(*op)
+            self.host(*op)                       # W1C of ERR happens here, before the events
+        if spi_abort:
+            self.err_event(ERR_SPI_ABORT)
+        self.err_commit()
+        self.in_cycle = False
         return self.outputs(), rdata
 
     # ---------- host interface (transaction level) ----------
     def host(self, cmd, eng=0, addr=0, data=0):
-        """Transaction-level model of one 32-bit SPI frame. Returns read data directly."""
+        """Transaction-level model of one 32-bit SPI frame. Returns read data directly.
+        Outside cycle() its error events are applied at once."""
+        r = self._host(cmd, eng, addr, data)
+        if not self.in_cycle:
+            self.err_commit()
+        return r
+
+    def _host(self, cmd, eng, addr, data):
         e = self.eng[eng] if eng < self.n else None
-        if e is None and cmd not in (RD_STATUS, CTRL):
-            return 0                                   # no such engine: ignored, reads 0
+        bad = lambda: self.err_event(ERR_BAD_CMD)            # noqa: E731
+        if cmd >= 12 or (cmd in ENGINE_CMDS and e is None):
+            bad()                                      # invalid command / no such engine
+            return 0
+        if e is None and cmd not in (RD_STATUS, CTRL, WR_GLB, RD_GLB):
+            return 0                                   # NOP
         if cmd == WR_IMEM:
             e.imem[addr & 31] = data & MASK16
         elif cmd == WR_CFG:
-            if addr < N_CFG_REGS:
-                e.regs[addr] = data & MASK16
+            a = addr & 15
+            if a < N_CFG_REGS:
+                e.regs[a] = data & MASK16
+            elif a >= 12:
+                bad()                                  # 11 (pin ALLOW) is not implemented yet
         elif cmd == WR_TXF:
             if len(e.txf) < FIFO_DEPTH:
                 e.txf.append(data & MASK16)
+            else:
+                self.err_event(ERR_TXF_OVF, eng)
         elif cmd == RD_RXF:
-            return e.rxf.popleft() if e.rxf else 0
+            if not e.rxf:
+                self.err_event(ERR_RXF_UDF, eng)
+                return 0
+            return e.rxf.popleft()
         elif cmd == RD_STATUS:
-            # [3:0] TX FIFO full, [7:4] RX FIFO not empty, [11:8] IRQ, per engine
+            # [3:0] TX FIFO full, [7:4] RX FIFO not empty, [11:8] IRQ, per engine; [12] ERR_ANY
             s = 0
             for i, en in enumerate(self.eng):
                 s |= (len(en.txf) >= FIFO_DEPTH) << i
                 s |= bool(en.rxf) << (4 + i)
                 s |= en.irq << (8 + i)
+            s |= self.err_any() << 12
             return s
         elif cmd == CTRL:
             for i, en in enumerate(self.eng):
                 if (data >> (4 + i)) & 1:
                     en.restart()
+                    if i < ERR_ENGINES:                # restart overrides the engine's drop
+                        self.err_pending &= ~(1 << (ERR_PUSH_DROP + i))
                 en.enabled = bool((data >> i) & 1)
         elif cmd == EXEC:
+            if e.enabled:
+                bad()                                  # illegal while enabled (still executes)
             e.pending = ("exec", data & MASK16)      # runs in the next clock cycle
         elif cmd == STEP:
+            if e.enabled:
+                bad()
             e.pending = ("step", 0)
         elif cmd == RD_DBG:
-            return [e.pc, e.x, e.y, e.osr, e.isr, e.crc_value(), self.flags_q, 0][addr & 7]
+            a = addr & 15
+            if a >= 9:
+                bad()
+                return 0
+            # 7, 8: raw pin ownership (not implemented yet, read 0)
+            return [e.pc, e.x, e.y, e.osr, e.isr, e.crc_value(), self.flags_q, 0, 0][a]
+        elif cmd == RD_GLB:
+            a = addr & 15
+            if a >= 10:
+                bad()
+                return 0
+            return {G_FLAGS_SET: self.flags_q, G_FLAGS_CLR: self.flags_q, G_ERR: self.err,
+                    G_TX_LEVEL: self.levels("tx"), G_RX_LEVEL: self.levels("rx")}.get(a, 0)
+        elif cmd == WR_GLB:
+            a = addr & 15
+            if a >= 10 or a in G_READ_ONLY:
+                bad()
+            elif a in (G_FLAGS_SET, G_FLAGS_CLR):
+                if not self.in_cycle:                  # inside cycle() it was applied pre-step
+                    v = data & 0xFF
+                    self.flags_q = (self.flags_q | v) if a == G_FLAGS_SET else (self.flags_q & ~v)
+            elif a == G_ERR:
+                self.err &= ~(data & ERR_W1C_MASK)     # events of this cycle are added after
+            # TS_DIV, PIN_CONFLICT, IRQ, IRQ_CFG: not implemented yet, writes ignored
         return 0
 
     # ---------- convenience (built on host commands only) ----------

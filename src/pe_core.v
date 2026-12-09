@@ -7,9 +7,17 @@
  * of model/sim.py class Chip (Chip.cycle). The SPI host front end wraps this.
  *
  * Host bus: h_valid with h_cmd/h_eng/h_addr/h_data for one cycle.
- *   Reads (RD_RXF=4, RD_STATUS=5, RD_DBG=9): h_rdata is valid combinationally
+ *   Reads (RD_RXF=4, RD_STATUS=5, RD_DBG=9, RD_GLB=11): h_rdata is valid combinationally
  *   in the same cycle (pre-edge state); RD_RXF pops at the edge.
- *   Writes (WR_IMEM=1, WR_CFG=2, WR_TXF=3, CTRL=6, EXEC=7, STEP=8) act at the edge.
+ *   Writes (WR_IMEM=1, WR_CFG=2, WR_TXF=3, CTRL=6, EXEC=7, STEP=8, WR_GLB=10) act at the
+ *   edge. Commands 12..15 are invalid (BAD_CMD).
+ * Global registers (WR_GLB / RD_GLB, h_addr[3:0]; docs/isa.md section 9):
+ *   0 TS (not yet, reads 0, read-only)   1 TS_DIV (not yet)   2 FLAGS / W1S   3 FLAGS / W1C
+ *   4 ERR (W1C)   5 PIN_CONFLICT, 6 IRQ, 7 IRQ_CFG (not yet)   8 TX_LEVEL   9 RX_LEVEL
+ *   10..15 reserved (BAD_CMD).
+ * ERR: [2:0] TXF_OVF  [3] SPI_ABORT  [6:4] RXF_UDF  [7] BAD_CMD  [10:8] PUSH_DROP
+ *      [11] CONFLICT_ANY (read-only, 0 for now)  [14:12] PIN_DENIED (0 for now).
+ *   Sticky, write-one-to-clear; an event in the same cycle as the clear wins.
  */
 `default_nettype none
 
@@ -30,19 +38,26 @@ module pe_core #(
     input  wire [3:0]    h_eng,
     input  wire [7:0]    h_addr,
     input  wire [15:0]   h_data,
+    input  wire          h_abort,     // SPI frame aborted by CS (pulse from pe_host_spi)
     output reg  [15:0]   h_rdata,
     output wire [15:0]   h_status,    // same layout as RD_STATUS
     // lockstep observation
     output wire [128*N-1:0] dbg_flat,
-    output wire [7:0]    flags
+    output wire [7:0]    flags,
+    output wire [15:0]   err
 );
 
   localparam WR_IMEM = 4'd1, WR_CFG = 4'd2, WR_TXF = 4'd3, RD_RXF = 4'd4,
-             RD_STATUS = 4'd5, CTRL = 4'd6, EXEC = 4'd7, STEP = 4'd8, RD_DBG = 4'd9;
+             RD_STATUS = 4'd5, CTRL = 4'd6, EXEC = 4'd7, STEP = 4'd8, RD_DBG = 4'd9,
+             WR_GLB = 4'd10, RD_GLB = 4'd11;
+  localparam G_TS = 4'd0, G_FLAGS_SET = 4'd2, G_FLAGS_CLR = 4'd3, G_ERR = 4'd4,
+             G_TX_LEVEL = 4'd8, G_RX_LEVEL = 4'd9;
+  localparam NE = (N < 3) ? N : 3;      // engines that report in ERR
 
   // ---------------- per-engine wiring ----------------
   wire [20*N-1:0] e_out_val, e_out_own, e_oe_val, e_oe_own;
   wire [N-1:0]    e_flag_we, e_flag_val, e_irq, e_txf_full, e_rxf_nempty;
+  wire [N-1:0]    e_txf_rej, e_push_drop, e_restart;
   wire [3*N-1:0]  e_flag_idx;
   wire [16*N-1:0] e_rxf_rdata;
 
@@ -56,11 +71,12 @@ module pe_core #(
   generate
     for (g = 0; g < N; g = g + 1) begin : g_eng
       wire sel = sel_valid && (h_eng == g);
+      assign e_restart[g] = h_valid && h_cmd == CTRL && h_data[4+g];
       pe_engine u_eng (
         .clk        (clk),
         .rst_n      (rst_n),
         .en         (en[g]),
-        .restart    (h_valid && h_cmd == CTRL && h_data[4+g]),
+        .restart    (e_restart[g]),
         .cfg_we     (sel && h_cmd == WR_CFG),
         .cfg_addr   (h_addr[3:0]),
         .cfg_wdata  (h_data),
@@ -70,6 +86,7 @@ module pe_core #(
         .txf_push   (sel && h_cmd == WR_TXF),
         .txf_wdata  (h_data),
         .txf_full   (e_txf_full[g]),
+        .txf_rej    (e_txf_rej[g]),
         .rxf_pop    (sel && h_cmd == RD_RXF),
         .rxf_rdata  (e_rxf_rdata[16*g +: 16]),
         .rxf_nempty (e_rxf_nempty[g]),
@@ -86,6 +103,7 @@ module pe_core #(
         .flag_idx   (e_flag_idx[3*g +: 3]),
         .flag_val   (e_flag_val[g]),
         .irq        (e_irq[g]),
+        .push_drop  (e_push_drop[g]),
         .dbg        (dbg_flat[128*g +: 128])
       );
     end
@@ -111,15 +129,62 @@ module pe_core #(
   // ---------------- 2-flop input synchronizer ----------------
   wire [19:0] raw = {uio_in, pin_val[11:5], pin_in_lo};
 
-  // ---------------- flags: engines apply in index order (higher wins) ----------------
+  // ---------------- global register decode ----------------
+  wire [3:0] g_addr  = h_addr[3:0];
+  wire       glb_wr  = h_valid && h_cmd == WR_GLB;
+  wire       glb_rd  = h_valid && h_cmd == RD_GLB;
+  wire       host_fset = glb_wr && g_addr == G_FLAGS_SET;
+  wire       host_fclr = glb_wr && g_addr == G_FLAGS_CLR;
+  wire       err_w1c   = glb_wr && g_addr == G_ERR;
+
+  // ---------------- flags: host write first, then engines in index order (higher wins) ----
   reg [7:0] flags_d;
   integer f;
   always @* begin
     flags_d = flags_q;
+    if (host_fset) flags_d = flags_d | h_data[7:0];
+    if (host_fclr) flags_d = flags_d & ~h_data[7:0];
     for (f = 0; f < N; f = f + 1)
       if (e_flag_we[f]) flags_d[e_flag_idx[3*f +: 3]] = e_flag_val[f];
   end
   assign flags = flags_q;
+
+  // ---------------- ERR: sticky error register, write-one-to-clear (events win) ----------
+  wire eng_cmd = h_cmd == WR_IMEM || h_cmd == WR_CFG || h_cmd == WR_TXF || h_cmd == RD_RXF ||
+                 h_cmd == EXEC || h_cmd == STEP || h_cmd == RD_DBG;
+  reg        bad_cmd;
+  reg [15:0] err_set;
+  reg [15:0] err_q;
+  integer x;
+  always @* begin
+    bad_cmd = 1'b0;
+    if (h_valid) begin
+      if (h_cmd >= 4'd12)                                   bad_cmd = 1'b1;   // invalid command
+      if (eng_cmd && !(h_eng < N))                          bad_cmd = 1'b1;   // no such engine
+      if (h_cmd == WR_CFG && g_addr >= 4'd12)               bad_cmd = 1'b1;
+      if (h_cmd == RD_DBG && g_addr >= 4'd9)                bad_cmd = 1'b1;
+      if ((h_cmd == WR_GLB || h_cmd == RD_GLB) && g_addr >= 4'd10) bad_cmd = 1'b1;
+      if (h_cmd == WR_GLB && (g_addr == G_TS || g_addr == G_TX_LEVEL || g_addr == G_RX_LEVEL))
+                                                            bad_cmd = 1'b1;   // read-only
+      for (x = 0; x < N; x = x + 1)                                           // EXEC/STEP only
+        if ((h_cmd == EXEC || h_cmd == STEP) && h_eng == x[3:0] && en[x]) bad_cmd = 1'b1;
+    end
+    err_set = 16'h0;
+    for (x = 0; x < NE; x = x + 1) begin
+      err_set[0 + x] = e_txf_rej[x];                                          // TXF_OVF
+      err_set[4 + x] = h_valid && h_cmd == RD_RXF && h_eng == x[3:0] && !e_rxf_nempty[x]; // RXF_UDF
+      err_set[8 + x] = e_push_drop[x] && !e_restart[x];                       // PUSH_DROP
+    end
+    err_set[3] = h_abort;                                                     // SPI_ABORT
+    err_set[7] = bad_cmd;                                                     // BAD_CMD
+  end
+  assign err = err_q;
+
+  always @(posedge clk) begin
+    if (!rst_n)       err_q <= 16'h0;
+    else if (err_w1c) err_q <= (err_q & ~(h_data & 16'h77FF)) | err_set;
+    else              err_q <= err_q | err_set;
+  end
 
   always @(posedge clk) begin
     if (!rst_n) begin
@@ -139,8 +204,20 @@ module pe_core #(
     status_w[N-1:0]   = e_txf_full;
     status_w[4+N-1:4] = e_rxf_nempty;
     status_w[8+N-1:8] = e_irq;
+    status_w[12]      = |err_q[14:0];                   // ERR_ANY
   end
   assign h_status = status_w;
+
+  // ---------------- FIFO levels (engines 0..3, one nibble each) ----------------
+  reg [15:0] tx_level, rx_level;
+  integer l;
+  always @* begin
+    tx_level = 16'h0; rx_level = 16'h0;
+    for (l = 0; l < N && l < 4; l = l + 1) begin
+      tx_level[4*l +: 3] = dbg_flat[128*l + 101 +: 3];
+      rx_level[4*l +: 3] = dbg_flat[128*l + 104 +: 3];
+    end
+  end
 
   // ---------------- host read data (pre-edge) ----------------
   reg [127:0] dsel;
@@ -155,23 +232,30 @@ module pe_core #(
         RD_RXF: if (sel_valid) h_rdata = e_rxf_rdata[16*h_eng[1:0] +: 16];
         RD_STATUS: h_rdata = status_w;
         RD_DBG: if (sel_valid) begin
-          case (h_addr[2:0])
-            3'd0: h_rdata = {11'h0, dsel[4:0]};     // PC
-            3'd1: h_rdata = dsel[20:5];             // X
-            3'd2: h_rdata = dsel[36:21];            // Y
-            3'd3: h_rdata = dsel[52:37];            // OSR
-            3'd4: h_rdata = dsel[68:53];            // ISR
-            3'd5: h_rdata = dsel[122:107];          // CRC (right-aligned value)
-            3'd6: h_rdata = {8'h0, flags_q};        // FLAGS
-            default: h_rdata = 16'h0;
+          case (g_addr)
+            4'd0: h_rdata = {11'h0, dsel[4:0]};     // PC
+            4'd1: h_rdata = dsel[20:5];             // X
+            4'd2: h_rdata = dsel[36:21];            // Y
+            4'd3: h_rdata = dsel[52:37];            // OSR
+            4'd4: h_rdata = dsel[68:53];            // ISR
+            4'd5: h_rdata = dsel[122:107];          // CRC (right-aligned value)
+            4'd6: h_rdata = {8'h0, flags_q};        // FLAGS
+            default: h_rdata = 16'h0;               // 7, 8: pin ownership (not yet); 9..15 bad
           endcase
         end
+        RD_GLB: case (g_addr)
+            G_FLAGS_SET, G_FLAGS_CLR: h_rdata = {8'h0, flags_q};
+            G_ERR:      h_rdata = err_q;
+            G_TX_LEVEL: h_rdata = tx_level;
+            G_RX_LEVEL: h_rdata = rx_level;
+            default:    h_rdata = 16'h0;            // TS, TS_DIV, PIN_CONFLICT, IRQ, IRQ_CFG
+          endcase                                   // (not yet), 10..15 reserved
         default: ;
       endcase
     end
   end
 
-  wire _unused = &{1'b0, pin_oe[11:0], pin_val[4:0], h_addr[7:5],
+  wire _unused = &{1'b0, pin_oe[11:0], pin_val[4:0], h_addr[7:4], glb_rd,
                    dsel[127:123], dsel[106:69]};
 
 `ifdef FORMAL

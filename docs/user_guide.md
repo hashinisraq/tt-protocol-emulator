@@ -47,7 +47,9 @@ behind the same 32-bit SPI frame protocol as the silicon, with virtual devices o
 2. Copy `host/protoemu.py`, `host/drivers.py` and `programs_bin.py` to the RP2350.
 3. Select the project, set the clock (30 MHz is signed off in every corner), reset it.
 4. Open a SPI link on the RP2350 GPIOs wired to `ui[0..2]` / `uo[7]` (mode 0, MSB first,
-   SCK at most f_clk / 10, so 3 MHz at 30 MHz; `machine.SoftSPI` works on any GPIOs):
+   SCK 2.5 MHz at a 30 MHz chip clock, CS_N low at least 6 chip clocks before the first SCK
+   edge and held at least 3 clocks after the last one; full table in
+   [isa.md section 9](isa.md); `machine.SoftSPI` works on any GPIOs):
 
 ```python
 import machine
@@ -128,7 +130,8 @@ bit timing is exact and can be checked by hand.
 
 - 32 instructions per engine, 4-word TX and RX FIFOs, 16-bit data path.
 - Signed-off clock: 30 MHz (all corners). Engine tick = f_clk / divider.
-- Host SPI link: SCK at most f_clk / 10. Fast protocols on several engines share it.
+- Host SPI link: SCK 2.5 MHz at 30 MHz (timing table in [isa.md section 9](isa.md)). Fast
+  protocols on several engines share it.
 - No direct engine-to-engine data path; engines coordinate through 8 shared flags, and
   bridging (for example UART to SPI) goes through the host.
 - Protocol-specific limits (CAN, USB, 10 Mbit Ethernet) are listed in isa.md §10.10.

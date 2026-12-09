@@ -82,3 +82,13 @@
     assert (lc_run <= stuff_n);
     assert (lc_stuff == (lc_run == stuff_n));   // a stuff bit is pending exactly at STUFF_N
   end
+
+  // ---------------- error outputs (Step 1) ----------------
+  // txf_rej: a host push that the FIFO does not take (full and no engine pop this cycle)
+  always @* if (f_ok) assert (txf_rej == (txf_push && txf_full && !tx_pop));
+  // push_drop: only a noblock PUSH that finds the RX FIFO full (and no host pop) drops a word
+  always @* if (f_ok && push_drop) begin
+    assert (issue && op == 3'd4 && !args[7] && !args[5]);
+    assert (rx_cnt == 3'd4 && !rxf_pop);
+    assert (!rx_push && !stall);
+  end

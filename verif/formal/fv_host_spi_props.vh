@@ -22,6 +22,7 @@
   wire fall   = ~s_sck[1] & s_sck[2];
   wire active = ~s_cs[1];
   wire csfall = ~s_cs[1] & s_cs[2];
+  wire csrise = s_cs[1] & ~s_cs[2];
 
   always @(posedge clk) begin
     if (!rst_n) begin
@@ -55,6 +56,8 @@
     // P4: MISO bit k of the frame (after k falling edges) is bit 31-k of the word captured
     //     at CS fall: previous read data, then status
     if (s_f < 6'd32) assert (spi_miso == s_out[6'd31 - s_f]);
+    // P5: a frame cut by CS after 1..31 bits pulses spi_abort exactly once
+    assert (spi_abort == ($past(csrise) && $past(s_n) != 6'd0 && $past(s_n) != 6'd32));
   end
 
   // inductive strengthening: the RTL state equals the shadow state

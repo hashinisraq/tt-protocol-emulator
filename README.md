@@ -131,12 +131,12 @@ Flexibility highlights:
 | `src/` | RTL: `project.v` (top), `pe_host_spi.v`, `pe_core.v`, `pe_engine.v` |
 | `programs/` | protocol programs (assembly) |
 | `model/` | `asm.py` assembler, `sim.py` cycle-accurate golden model, `protocols.py` reference devices, model tests |
-| `verif/` | lockstep RTL-vs-model testbench (cocotb), `formal/` proofs, `coverage/`, `mutation/`, `sigrok/`, `i2c_rtl/` harness for a local third-party RTL check |
+| `verif/` | lockstep RTL-vs-model testbench (cocotb), `formal/` proofs, `coverage/`, `mutation/`, `sigrok/`, `i2c_rtl/` harness for a local third-party RTL check, `golden/` program manifest, `baseline/` regression baseline |
 | `test/` | Tiny Tapeout full-chip tests over SPI (also run as gate-level tests) |
 | `host/` | host driver `protoemu.py` (simulator or real SPI), protocol drivers `drivers.py`, MicroPython program export, driver tests |
 | `examples/` | runnable examples (UART, I2C, three protocols at once, a new protocol, logic analyzer) |
 | `playground/` | browser playground: `emu.js` (JavaScript port of assembler and model), `index.html`, cross-check against the Python model |
-| `docs/` | `writeup.md` competition write-up, `isa.md` specification, `verification.md`, `user_guide.md`, `flexibility_trial.md`, `info.md` datasheet page |
+| `docs/` | `writeup.md` competition write-up, `isa.md` specification, `verification.md`, `user_guide.md`, `flexibility_trial.md`, `info.md` datasheet page, `ppa_plan.md` area/timing plan and measured deltas |
 
 ## Verification
 
@@ -144,17 +144,17 @@ Full write-up: [docs/verification.md](docs/verification.md).
 
 | Layer | Result |
 |---|---|
-| Golden model (`model/sim.py`) vs independent reference devices (`model/protocols.py`) | 46 protocol and feature tests |
-| RTL lockstep: pins, flags, host reads and every engine register compared **every clock** | 26 directed tests, 0 mismatches |
-| Constrained random lockstep (random programs, configs, pins, host traffic, line coder) | 100 seeds x 4,000 cycles, 0 mismatches |
-| Full chip over the SPI host port, RTL and **gate level** | 4 tests incl. 3 protocols on 3 engines at once |
-| **Formal proofs** (Yosys + Z3, k-induction, unbounded): host port frame decode, FIFO order and limits, line-coder stuffing, pin ownership, flags | 3 of 3 proved |
-| **Code coverage** (Verilator, whole lockstep suite) | line 99-100 %, branch 100 %, toggle 95-97 % |
+| Golden model (`model/sim.py`) vs independent reference devices (`model/protocols.py`) | 46 protocol and feature tests, 13 global-register tests, golden program manifest (44 programs, 540 words) |
+| RTL lockstep: pins, flags, ERR, host reads and every engine register compared **every clock** | 30 directed tests, 0 mismatches |
+| Constrained random lockstep (random programs, configs, pins, host traffic, line coder) | 100 seeds x 4,000 cycles, plus 8 seeds x 3,000 cycles with global-register traffic, invalid commands and SPI aborts; 0 mismatches |
+| Full chip over the SPI host port, RTL and **gate level** | 5 tests incl. 3 protocols on 3 engines at once and the global registers |
+| **Formal proofs** (Yosys + Z3, k-induction, unbounded): host port frame decode and abort, FIFO order and limits, line-coder stuffing, pin ownership, flags, ERR / BAD_CMD / global register reads | 3 of 3 proved |
+| **Code coverage** (Verilator, whole lockstep suite) | line 99-100 %, branch 97-100 %, toggle 93-96 % (uncovered: BAD_CMD for EXEC/STEP to a running engine, tested at the SPI level; ERR bits reserved for later features) |
 | **Mutation testing**: one bug inserted at a time, do the tests notice? | 180 of 194 valid mutants killed (92.8 %); all 14 survivors checked by hand: no visible effect |
 | **Independent decoding** with sigrok (shares no code with this project) | 23 of 25 cases, 2 decoder limits |
 | Third-party RTL: I2C program vs OpenCores `i2cSlave` over host SPI | passes (local check, source not redistributed) |
 | Host driver (`host/`) on the model behind the SPI frame protocol | 8 tests incl. all examples |
-| Browser playground model (`playground/emu.js`) vs Python model, random programs and configs | 300 scenarios, 251,200 clocks, 0 mismatches |
+| Browser playground model (`playground/emu.js`) vs Python model: random programs and configs, plus every host command (global registers, invalid commands, W1C, each error) through the same cycle function | 406 scenarios (300 random, 100 random host-command, 6 directed), 333,764 clocks, 0 mismatches |
 | Verilator `-Wall` lint | clean |
 
 ## How to run
@@ -191,7 +191,7 @@ python3 verif/sigrok/run_sigrok.py       # needs sigrok-cli
 
 # regression baseline: golden manifest of all assembled programs, then the whole local suite
 python3 -I verif/golden/check_golden.py  # 44 programs, 540 words, see verif/baseline/BASELINE.md
-bash verif/baseline/run_baseline.sh      # COVERAGE=1 SIGROK=1 for the slow parts
+bash verif/baseline/run_baseline.sh      # RUN_COVERAGE=1 RUN_SIGROK=1 for the slow parts
 
 # assemble a program
 python3 model/asm.py programs/uart_tx.asm

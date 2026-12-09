@@ -6,6 +6,11 @@ const out = scs.map(sc => {
   const chip = new P.Chip(3);
   sc.engines.forEach((e, i) => { chip.eng[i].imem = e.imem.slice(); chip.eng[i].regs = e.regs.slice(); });
   chip.enable(sc.enable, 7);
+  if (sc.mode === "cycle")
+    return sc.ops.map(([ui, uio, op, ab]) => {
+      const [out, rd] = chip.cycle(ui, uio, op, ab);
+      return out.concat([rd, chip.err, chip.flags_q]);
+    });
   return sc.ops.map(([ui, uio, op]) => {
     let rd = null;
     if (op && op[0] === "push") chip.txPush(op[1], op[2]);

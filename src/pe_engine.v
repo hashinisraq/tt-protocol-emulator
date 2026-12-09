@@ -29,6 +29,7 @@ module pe_engine (
     input  wire         txf_push,
     input  wire [15:0]  txf_wdata,
     output wire         txf_full,
+    output wire         txf_rej,     // host push refused this cycle (FIFO full, no pop)
     input  wire         rxf_pop,
     output wire [15:0]  rxf_rdata,
     output wire         rxf_nempty,
@@ -46,6 +47,7 @@ module pe_engine (
     output reg  [2:0]   flag_idx,
     output reg          flag_val,
     output reg          irq,
+    output reg          push_drop,   // noblock PUSH dropped its word this cycle
     output wire [127:0] dbg
 );
 
@@ -288,7 +290,7 @@ module pe_engine (
     n_crc_on = crc_on; n_irq = irq;
     n_out_val = out_val; n_out_own = out_own; n_oe_val = oe_val; n_oe_own = oe_own;
     tx_pop = 1'b0; rx_push = 1'b0; rx_push_data = 16'h0;
-    flag_we = 1'b0; flag_idx = 3'd0; flag_val = 1'b0;
+    flag_we = 1'b0; flag_idx = 3'd0; flag_val = 1'b0; push_drop = 1'b0;
     stall = 1'b0; take = 1'b0; jaddr = 5'd0; feed = 1'b0; strm = 16'h0; nbits = 5'd0;
     ed_valid = 1'b0; ed_dirs = 1'b0; ed_base = 5'd0; ed_cnt = 5'd0; ed_val = 16'h0;
     v = 16'h0; data = 16'h0; osr_src = osr; cnt_src = osr_cnt; m = 16'h0;
@@ -508,6 +510,7 @@ module pe_engine (
               stall = 1'b1;
             end else begin
               n_isr = 16'h0; n_isr_cnt = 5'd0;                  // noblock + full: drop
+              push_drop = 1'b1;
             end
           end
         end
@@ -605,6 +608,7 @@ module pe_engine (
   // ------------------------------------------------------------------
   wire tx_push_ok = txf_push && (!txf_full || tx_pop);
   wire rx_pop_ok  = rxf_pop && rxf_nempty;
+  assign txf_rej  = txf_push && !tx_push_ok;
 
   always @(posedge clk) begin
     if (!rst_n) begin

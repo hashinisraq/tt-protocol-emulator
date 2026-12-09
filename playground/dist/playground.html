@@ -246,6 +246,15 @@
     linecode: [10, 0, 2], stuff_n: [10, 2, 4], stuff_any: [10, 6, 1], lc_diff: [10, 7, 1],
   };
   const N_CFG_REGS = 11;
+  // Host commands and global registers (docs/isa.md section 9), same as model/sim.py
+  const WR_IMEM = 1, WR_CFG = 2, WR_TXF = 3, RD_RXF = 4, RD_STATUS = 5, CTRL = 6, EXEC = 7,
+        STEP = 8, RD_DBG = 9, WR_GLB = 10, RD_GLB = 11;
+  const ENGINE_CMDS = [WR_IMEM, WR_CFG, WR_TXF, RD_RXF, EXEC, STEP, RD_DBG];
+  const PRE_CMDS = [RD_RXF, RD_STATUS, RD_DBG, RD_GLB, EXEC, STEP];
+  const G_TS = 0, G_FLAGS_SET = 2, G_FLAGS_CLR = 3, G_ERR = 4, G_TX_LEVEL = 8, G_RX_LEVEL = 9;
+  const G_READ_ONLY = [G_TS, G_TX_LEVEL, G_RX_LEVEL];
+  const ERR_TXF_OVF = 0, ERR_SPI_ABORT = 3, ERR_RXF_UDF = 4, ERR_BAD_CMD = 7, ERR_PUSH_DROP = 8;
+  const ERR_W1C_MASK = 0x77FF, ERR_ENGINES = 3;
   const bitrev16 = v => { let r = 0; for (let i = 0; i < 16; i++) r |= ((v >> i) & 1) << (15 - i); return r; };
 
   class Engine {
@@ -403,6 +412,7 @@
           if (iff && this.isr_cnt < this.pushThresh) return [false, null];
           if (this.rxf.length < FIFO_DEPTH) this.rxf.push(this.isr);
           else if (blk) return [true, null];
+          else this.chip.errEvent(ERR_PUSH_DROP, this.idx);       // noblock + full: dropped
           this.isr = 0; this.isr_cnt = 0;
         }
         return [false, null];
@@ -483,6 +493,18 @@
       const mk = v => Array.from({ length: n }, () => new Array(NPINS).fill(v));
       this.out_val = mk(0); this.out_own = mk(false); this.oe_val = mk(0); this.oe_own = mk(false);
       this.ncycle = 0;
+      this.err = 0; this.err_pending = 0; this.host_flag_op = null; this.in_cycle = false;
+    }
+    errEvent(base, eng) {
+      if (eng === undefined) this.err_pending |= 1 << base;
+      else if (eng < ERR_ENGINES) this.err_pending |= 1 << (base + eng);
+    }
+    errCommit() { this.err |= this.err_pending; this.err_pending = 0; }
+    errAny() { return (this.err & 0x7FFF) ? 1 : 0; }
+    levels(which) {
+      let v = 0;
+      this.eng.slice(0, 4).forEach((e, i) => { v |= Math.min((which === "tx" ? e.txf : e.rxf).length, 7) << (4 * i); });
+      return v;
     }
     pinIn(i) { return this.sync2[i % NPINS]; }
     drive(e, base, count, value, dirs) {
@@ -508,17 +530,102 @@
       return [uo, uio, uoe];
     }
     flagWrite(idx, v) { if (v) this.flags_d |= 1 << idx; else this.flags_d &= ~(1 << idx); }
-    step(ui_in = 0, uio_in = 0) {
+    step(ui_in = 0, uio_in = 0, commit = true) {
       const [val] = this.resolved(), raw = new Array(NPINS).fill(0);
       for (let k = 0; k < 5; k++) raw[k] = (ui_in >> (3 + k)) & 1;
       for (let k = 0; k < 7; k++) raw[5 + k] = val[5 + k];
       for (let k = 0; k < 8; k++) raw[12 + k] = (uio_in >> k) & 1;
       this.flags_d = this.flags_q;
+      if (this.host_flag_op !== null) {              // host first, then engines 0..N-1
+        const [a, v] = this.host_flag_op;
+        this.flags_d = (a === G_FLAGS_SET ? (this.flags_d | v) : (this.flags_d & ~v)) & 0xFF;
+        this.host_flag_op = null;
+      }
       for (const e of this.eng) e.clock();
       this.flags_q = this.flags_d;
       this.sync2 = this.sync1; this.sync1 = raw;
       this.ncycle += 1;
+      if (commit) this.errCommit();
       return this.outputs();
+    }
+    // one clock with an optional host op [cmd, eng, addr, data] (Chip.cycle in model/sim.py)
+    cycle(ui_in = 0, uio_in = 0, op = null, spiAbort = false) {
+      let rdata = null;
+      this.in_cycle = true;
+      if (op && op[0] === WR_GLB && [G_FLAGS_SET, G_FLAGS_CLR].includes(op[2] & 15))
+        this.host_flag_op = [op[2] & 15, op[3] & 0xFF];
+      if (op && PRE_CMDS.includes(op[0])) rdata = this.host(...op);
+      this.step(ui_in, uio_in, false);
+      if (op && !PRE_CMDS.includes(op[0])) this.host(...op);
+      if (spiAbort) this.errEvent(ERR_SPI_ABORT);
+      this.errCommit();
+      this.in_cycle = false;
+      return [this.outputs(), rdata];
+    }
+    // one host transaction (Chip.host in model/sim.py); outside cycle() errors apply at once
+    host(cmd, eng = 0, addr = 0, data = 0) {
+      const r = this._host(cmd, eng, addr, data);
+      if (!this.in_cycle) this.errCommit();
+      return r;
+    }
+    _host(cmd, eng, addr, data) {
+      const e = eng < this.n ? this.eng[eng] : null;
+      const bad = () => this.errEvent(ERR_BAD_CMD);
+      if (cmd >= 12 || (ENGINE_CMDS.includes(cmd) && e === null)) { bad(); return 0; }
+      if (e === null && ![RD_STATUS, CTRL, WR_GLB, RD_GLB].includes(cmd)) return 0;
+      const a = addr & 15;
+      if (cmd === WR_IMEM) e.imem[addr & 31] = data & MASK16;
+      else if (cmd === WR_CFG) {
+        if (a < N_CFG_REGS) e.regs[a] = data & MASK16;
+        else if (a >= 12) bad();
+      } else if (cmd === WR_TXF) {
+        if (e.txf.length < FIFO_DEPTH) e.txf.push(data & MASK16);
+        else this.errEvent(ERR_TXF_OVF, eng);
+      } else if (cmd === RD_RXF) {
+        if (!e.rxf.length) { this.errEvent(ERR_RXF_UDF, eng); return 0; }
+        return e.rxf.shift();
+      } else if (cmd === RD_STATUS) {
+        let st = 0;
+        this.eng.forEach((en, i) => {
+          st |= (en.txf.length >= FIFO_DEPTH ? 1 : 0) << i;
+          st |= (en.rxf.length ? 1 : 0) << (4 + i);
+          st |= (en.irq ? 1 : 0) << (8 + i);
+        });
+        return st | (this.errAny() << 12);
+      } else if (cmd === CTRL) {
+        this.eng.forEach((en, i) => {
+          if ((data >> (4 + i)) & 1) {
+            en.restart();
+            if (i < ERR_ENGINES) this.err_pending &= ~(1 << (ERR_PUSH_DROP + i));
+          }
+          en.enabled = !!((data >> i) & 1);
+        });
+      } else if (cmd === EXEC) {
+        if (e.enabled) bad();
+        e.pending = ["exec", data & MASK16];
+      } else if (cmd === STEP) {
+        if (e.enabled) bad();
+        e.pending = ["step", 0];
+      } else if (cmd === RD_DBG) {
+        if (a >= 9) { bad(); return 0; }
+        return [e.pc, e.x, e.y, e.osr, e.isr, e.crcValue(), this.flags_q, 0, 0][a];
+      } else if (cmd === RD_GLB) {
+        if (a >= 10) { bad(); return 0; }
+        if (a === G_FLAGS_SET || a === G_FLAGS_CLR) return this.flags_q;
+        if (a === G_ERR) return this.err;
+        if (a === G_TX_LEVEL) return this.levels("tx");
+        if (a === G_RX_LEVEL) return this.levels("rx");
+        return 0;
+      } else if (cmd === WR_GLB) {
+        if (a >= 10 || G_READ_ONLY.includes(a)) bad();
+        else if (a === G_FLAGS_SET || a === G_FLAGS_CLR) {
+          if (!this.in_cycle) {
+            const v = data & 0xFF;
+            this.flags_q = a === G_FLAGS_SET ? (this.flags_q | v) : (this.flags_q & ~v);
+          }
+        } else if (a === G_ERR) this.err &= ~(data & ERR_W1C_MASK);
+      }
+      return 0;
     }
     // host helpers (transaction level, like Chip.host in model/sim.py)
     configure(eng, fields) {
@@ -534,14 +641,14 @@
       this.configure(eng, Object.assign({ wrap_bottom: prog.wrap_bottom, wrap_top: prog.wrap_top,
         side_count: prog.side_count, side_opt: prog.side_opt, side_pindir: prog.side_pindir }, fields));
     }
-    enable(mask, restart = 0) {
-      this.eng.forEach((e, i) => { if ((restart >> i) & 1) e.restart(); e.enabled = !!((mask >> i) & 1); });
-    }
-    txPush(eng, w) { const e = this.eng[eng]; if (e.txf.length < FIFO_DEPTH) { e.txf.push(w & MASK16); return true; } return false; }
-    rxPop(eng) { const e = this.eng[eng]; return e.rxf.length ? e.rxf.shift() : null; }
+    enable(mask, restart = 0) { this.host(CTRL, 0, 0, (restart << 4) | mask); }
+    // page helpers: check first, so polling a full/empty FIFO raises no error
+    txPush(eng, w) { if (this.eng[eng].txf.length >= FIFO_DEPTH) return false; this.host(WR_TXF, eng, 0, w); return true; }
+    rxPop(eng) { return this.eng[eng].rxf.length ? this.host(RD_RXF, eng) : null; }
   }
 
-  const api = { assemble, AsmError, Chip, CFG_FIELDS, NPINS };
+  const api = { assemble, AsmError, Chip, CFG_FIELDS, NPINS, WR_IMEM, WR_CFG, WR_TXF, RD_RXF,
+                RD_STATUS, CTRL, EXEC, STEP, RD_DBG, WR_GLB, RD_GLB };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.ProtoEmu = api;
 })(typeof window !== "undefined" ? window : this);

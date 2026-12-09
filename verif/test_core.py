@@ -34,11 +34,14 @@ from protocols import (hdlc_frame, hdlc_decode_wave, hdlc_rx_frames,  # noqa: E4
                        manchester_decode_wave)
 import protocols as P  # noqa: E402
 from sim import (Chip, CFG_FIELDS, N_CFG_REGS, WR_IMEM, WR_CFG, WR_TXF,  # noqa: E402
-                 RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG)
+                 RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG, WR_GLB, RD_GLB,
+                 G_TS, G_TS_DIV, G_FLAGS_SET, G_FLAGS_CLR, G_ERR, G_PIN_CONFLICT, G_IRQ,
+                 G_IRQ_CFG, G_TX_LEVEL, G_RX_LEVEL, ERR_TXF_OVF, ERR_SPI_ABORT, ERR_RXF_UDF,
+                 ERR_BAD_CMD, ERR_PUSH_DROP)
 
 N = int(os.environ.get("N", "4"))    # engines in pe_core (silicon: 3)
 PROG_DIR = os.path.join(HERE, "..", "programs")
-READS = (RD_RXF, RD_STATUS, RD_DBG)
+READS = (RD_RXF, RD_STATUS, RD_DBG, RD_GLB)
 
 # dbg port layout (see pe_engine.v)
 DBG_FIELDS = [("pc", 0, 5), ("x", 5, 16), ("y", 21, 16), ("osr", 37, 16), ("isr", 53, 16),
@@ -61,11 +64,12 @@ def prog(name):
 _TRACE = open(os.environ["COV_TRACE"], "a", buffering=1) if os.environ.get("COV_TRACE") else None
 
 
-def trace(rst_n, pins_lo, uio, op):
+def trace(rst_n, pins_lo, uio, op, abort=False):
     """Optional stimulus trace (COV_TRACE=file) replayed by verif/coverage for RTL coverage."""
     if _TRACE:
         hv, cmd, eng, addr, data = (0, 0, 0, 0, 0) if op is None else (1,) + tuple(op)
-        _TRACE.write("%d %d %d %d %d %d %d %d\n" % (rst_n, pins_lo, uio, hv, cmd, eng, addr, data))
+        _TRACE.write("%d %d %d %d %d %d %d %d %d\n" % (rst_n, pins_lo, uio, hv, cmd, eng, addr,
+                                                       data, int(abort)))
 
 
 class Lockstep:
@@ -82,7 +86,8 @@ class Lockstep:
         if not self.clk_started:
             cocotb.start_soon(Clock(d.clk, 10, "ns").start())
             self.clk_started = True
-        for sig in (d.h_valid, d.h_cmd, d.h_eng, d.h_addr, d.h_data, d.pin_in_lo, d.uio_in):
+        for sig in (d.h_valid, d.h_cmd, d.h_eng, d.h_addr, d.h_data, d.h_abort, d.pin_in_lo,
+                    d.uio_in):
             sig.value = 0
         d.rst_n.value = 0
         for _ in range(3):
@@ -92,8 +97,9 @@ class Lockstep:
         d.rst_n.value = 1
         self.model = Chip(N)
 
-    async def cycle(self, op=None, pins_lo=None, uio=None):
-        """One clock: drive inputs (at falling edge), clock RTL and model, compare."""
+    async def cycle(self, op=None, pins_lo=None, uio=None, abort=False):
+        """One clock: drive inputs (at falling edge), clock RTL and model, compare.
+        abort=True pulses h_abort (SPI frame aborted) in this cycle."""
         d = self.dut
         pins_lo = self.idle[0] if pins_lo is None else pins_lo
         uio = self.idle[1] if uio is None else uio
@@ -105,12 +111,13 @@ class Lockstep:
             cmd, eng, addr, data = op
             d.h_valid.value, d.h_cmd.value, d.h_eng.value = 1, cmd, eng
             d.h_addr.value, d.h_data.value = addr, data
-        trace(1, pins_lo, uio, op)
+        d.h_abort.value = int(abort)
+        trace(1, pins_lo, uio, op, abort)
         await Timer(1, "ns")
         rtl_rd = int(d.h_rdata.value) if op is not None and op[0] in READS else None
 
         await RisingEdge(d.clk)
-        (m_uo, m_uio, m_oe), m_rd = self.model.cycle(pins_lo << 3, uio, op)
+        (m_uo, m_uio, m_oe), m_rd = self.model.cycle(pins_lo << 3, uio, op, spi_abort=abort)
         await ReadOnly()
         self.ncycles += 1
         c = self.ncycles
@@ -123,6 +130,8 @@ class Lockstep:
                         f"model={[hex(v) for v in (m_uo, m_uio, m_oe)]}")
         if int(d.flags.value) != self.model.flags_q:
             errs.append(f"flags rtl={int(d.flags.value):#04x} model={self.model.flags_q:#04x}")
+        if int(d.err.value) != self.model.err:
+            errs.append(f"ERR rtl={int(d.err.value):#06x} model={self.model.err:#06x}")
         dbg = int(d.dbg_flat.value)
         for i, e in enumerate(self.model.eng):
             word = (dbg >> (128 * i)) & ((1 << 128) - 1)
@@ -1120,3 +1129,193 @@ async def test_random_lockstep(dut):
             await ls.cycle(op, pins_lo, uio)
         dut._log.info(f"seed {seed}: {cycles} cycles ok")
     dut._log.info(f"random lockstep: {seeds} seeds, {ls.ncycles} cycles total, 0 mismatches")
+
+
+# ============================== global register block (Step 1) ==============================
+# Same scenarios as model/test_global_regs.py; every cycle is also compared RTL vs model
+# (pins, FLAGS, ERR, engine state, host read data).
+BAD = 1 << ERR_BAD_CMD
+
+
+async def g_rd(ls, addr):
+    _, r = await ls.cycle((RD_GLB, 0, addr, 0))
+    return r
+
+
+async def g_clear_err(ls):
+    await ls.cycle((WR_GLB, 0, G_ERR, 0xFFFF))
+    assert await g_rd(ls, G_ERR) == 0
+
+
+async def g_start(ls, eng, src, **fields):
+    await ls.load(eng, assemble(src), **fields)
+    await ls.ctrl(1 << eng, 1 << eng)
+
+
+async def g_idle(ls, n):
+    for _ in range(n):
+        await ls.cycle()
+
+
+@cocotb.test()
+async def test_global_regs_reset_flags_levels(dut):
+    """Reset values, not-yet-implemented addresses, FLAGS W1S/W1C, TX/RX levels."""
+    ls = Lockstep(dut)
+    await ls.reset()
+    for a in range(10):
+        assert await g_rd(ls, a) == 0, a
+    for a in (G_TS_DIV, G_PIN_CONFLICT, G_IRQ, G_IRQ_CFG):
+        await ls.cycle((WR_GLB, 0, a, 0xFFFF))
+        assert await g_rd(ls, a) == 0
+    assert ls.model.err == 0
+    await ls.cycle((WR_GLB, 0, G_FLAGS_SET, 0x1A5))
+    assert await g_rd(ls, G_FLAGS_SET) == 0xA5 and await g_rd(ls, G_FLAGS_CLR) == 0xA5
+    _, r = await ls.cycle((RD_DBG, 0, 6, 0))
+    assert r == 0xA5
+    await ls.cycle((WR_GLB, 0, G_FLAGS_CLR, 0x81))
+    assert ls.model.flags_q == 0x24
+    for i in range(4):
+        await ls.cycle((WR_TXF, 1, 0, i))
+    assert await g_rd(ls, G_TX_LEVEL) == 4 << 4
+    await ls.cycle((WR_TXF, 1, 0, 99))                       # 5th push: refused
+    assert ls.model.err == 1 << (ERR_TXF_OVF + 1)
+    _, st = await ls.cycle((RD_STATUS, 0, 0, 0))
+    assert st & (1 << 12)
+    await g_clear_err(ls)
+    _, r = await ls.cycle((RD_RXF, 2, 0, 0))
+    assert r == 0 and ls.model.err == 1 << (ERR_RXF_UDF + 2)
+    await g_clear_err(ls)
+    await g_start(ls, 2, " push\n push\n push\n.wrap_target\n jmp 3\n.wrap")
+    await g_idle(ls, 8)
+    assert await g_rd(ls, G_RX_LEVEL) == 3 << 8
+    dut._log.info("global registers: reset values, flags, levels, TXF_OVF, RXF_UDF ok")
+
+
+@cocotb.test()
+async def test_global_flag_priority(dut):
+    """An engine flag write wins over a host W1S/W1C of the same flag in the same cycle."""
+    ls = Lockstep(dut)
+    await ls.reset()
+    await g_start(ls, 0, ".wrap_target\n flag set 3\n.wrap")
+    await g_idle(ls, 3)
+    await ls.cycle((WR_GLB, 0, G_FLAGS_CLR, 0x08))
+    assert ls.model.flags_q & 0x08
+    await ls.ctrl(0, 0b001)
+    await ls.reset()
+    await g_start(ls, 1, ".wrap_target\n flag clr 3\n.wrap")
+    await g_idle(ls, 3)
+    await ls.cycle((WR_GLB, 0, G_FLAGS_SET, 0x18))
+    assert ls.model.flags_q & 0x18 == 0x10
+    dut._log.info("flag priority (host first, engines after) ok")
+
+
+@cocotb.test()
+async def test_global_bad_cmd(dut):
+    """Every BAD_CMD condition sets ERR[7]; legal / not-yet-used accesses do not."""
+    ls = Lockstep(dut)
+    await ls.reset()
+    ops = [(12, 0, 0, 0), (15, 0, 0, 0), (WR_CFG, N, 0, 1), (RD_RXF, 15, 0, 0),
+           (EXEC, N, 0, 0), (WR_CFG, 0, 12, 1), (WR_CFG, 0, 15, 1), (RD_DBG, 0, 9, 0),
+           (RD_DBG, 0, 15, 0), (RD_GLB, 0, 10, 0), (WR_GLB, 0, 15, 0), (WR_GLB, 0, G_TS, 1),
+           (WR_GLB, 0, G_TX_LEVEL, 1), (WR_GLB, 0, G_RX_LEVEL, 1)]
+    for op in ops:
+        await g_clear_err(ls)
+        await ls.cycle(op)
+        assert ls.model.err == BAD, op
+    await g_clear_err(ls)
+    for op in [(0, 9, 0, 0), (RD_STATUS, 9, 0, 0), (CTRL, 9, 0, 0), (WR_CFG, 0, 11, 1),
+               (RD_DBG, 0, 7, 0), (RD_DBG, 0, 8, 0), (WR_GLB, 0, G_TS_DIV, 3),
+               (WR_CFG, 0, 17, 0x55)]:
+        await ls.cycle(op)
+        assert ls.model.err == 0, op
+    assert ls.model.eng[0].regs[1] == 0x55                       # addr[3:0] aliasing
+    await ls.cycle((EXEC, 0, 0, 0xC025))                         # set x, 5 (engine disabled)
+    _, r = await ls.cycle((RD_DBG, 0, 9, 0))
+    assert r == 0                                                # no longer an alias of X
+    dut._log.info("BAD_CMD conditions ok")
+
+
+@cocotb.test()
+async def test_global_err_w1c_and_push_drop(dut):
+    """ERR W1C with event-wins, read-only bit, PUSH_DROP suppressed by a same-cycle restart,
+    SPI abort and status bit 12."""
+    ls = Lockstep(dut)
+    await ls.reset()
+    _, st = await ls.cycle((RD_STATUS, 0, 0, 0))
+    assert not st & (1 << 12)
+    await ls.cycle(abort=True)
+    assert ls.model.err == 1 << ERR_SPI_ABORT
+    _, st = await ls.cycle((RD_STATUS, 0, 0, 0))
+    assert st & (1 << 12)
+    await g_clear_err(ls)
+
+    await g_start(ls, 0, ".wrap_target\n push noblock\n.wrap")    # drops every clock once full
+    await g_idle(ls, 10)
+    assert ls.model.err == 1 << ERR_PUSH_DROP
+    await ls.cycle((WR_GLB, 0, G_ERR, 1 << ERR_PUSH_DROP))         # clear during a drop
+    assert ls.model.err == 1 << ERR_PUSH_DROP
+    await ls.ctrl(0, 0b001)
+    await g_clear_err(ls)
+
+    e = ls.model.eng[0]
+    ticks = lambda: e.enabled and e.acc + 256 >= e.clkdiv          # noqa: E731
+    await g_start(ls, 0, ".wrap_target\n push noblock\n.wrap", clkdiv_int=8)
+    await g_idle(ls, 60)
+    while not ticks():
+        await ls.cycle()
+    await ls.cycle()
+    await g_clear_err(ls)
+    while not ticks():
+        await ls.cycle()
+    await ls.ctrl(0b001, 0b001)                                    # restart on the drop tick
+    assert not ls.model.err & (1 << ERR_PUSH_DROP)
+    dut._log.info("ERR W1C, PUSH_DROP/restart, SPI_ABORT, status bit 12 ok")
+
+
+@cocotb.test()
+async def test_random_global(dut):
+    """Constrained random with the Step 1 host traffic added: WR_GLB/RD_GLB to any address,
+    invalid commands, invalid engines, SPI abort pulses, on top of random programs."""
+    seeds = int(os.environ.get("GSEEDS", "8"))
+    cycles = int(os.environ.get("CYCLES", "3000"))
+    ls = Lockstep(dut)
+    for seed in range(seeds):
+        rng = random.Random(1000 + seed)
+        await ls.reset()
+        for e in range(N):
+            for i in range(32):
+                await ls.cycle((WR_IMEM, e, i, rand_word(rng, seed % 2 == 1)))
+            for r in range(N_CFG_REGS):
+                v = rng.getrandbits(16) if r else rng.choice([1, 1, 2, 3])
+                await ls.cycle((WR_CFG, e, r, v))
+        await ls.ctrl((1 << N) - 1, rng.getrandbits(N))
+        pins_lo = uio = 0
+        for _ in range(cycles):
+            if rng.random() < 0.3:
+                pins_lo = rng.getrandbits(5)
+            if rng.random() < 0.3:
+                uio = rng.getrandbits(8)
+            e = rng.randrange(N) if rng.random() < 0.9 else rng.randrange(N, 16)
+            r = rng.random()
+            op = None
+            if r < 0.15:
+                op = (WR_TXF, e, 0, rng.getrandbits(16))
+            elif r < 0.27:
+                op = (RD_RXF, e, 0, 0)
+            elif r < 0.37:
+                op = (RD_GLB, 0, rng.getrandbits(8), 0)
+            elif r < 0.45:
+                op = (WR_GLB, 0, rng.choice([2, 3, 4, 4, rng.getrandbits(8)]), rng.getrandbits(16))
+            elif r < 0.47:
+                op = (rng.randrange(12, 16), e, rng.getrandbits(8), rng.getrandbits(16))
+            elif r < 0.49:
+                op = (RD_DBG, e, rng.getrandbits(8), 0)
+            elif r < 0.50:
+                op = (RD_STATUS, 0, 0, 0)
+            elif r < 0.505:
+                op = (CTRL, 0, 0, (rng.getrandbits(N) << 4) | rng.getrandbits(N))
+            elif r < 0.52 and (e >= N or not ls.model.eng[e].enabled):
+                op = (STEP, e, 0, 0) if rng.random() < 0.5 else (EXEC, e, 0, rng.getrandbits(16))
+            await ls.cycle(op, pins_lo, uio, abort=rng.random() < 0.01)
+        dut._log.info(f"global seed {seed}: {cycles} cycles ok, ERR={ls.model.err:#06x}")
+    dut._log.info(f"random global: {seeds} seeds, {ls.ncycles} cycles total, 0 mismatches")

@@ -217,7 +217,8 @@ class ProtoEmu:
 # ------------------------------------------------------------------ transports
 class SpiTransport:
     """Real chip. spi_xfer(bytes4) -> bytes4 does one CS-framed, mode-0, MSB-first
-    exchange (SCK <= f_clk / 10). Example (MicroPython on the RP2350):
+    exchange (SCK timing in docs/isa.md section 9: 2.5 MHz at a 30 MHz chip clock, CS_N
+    setup >= 6 and hold >= 3 chip clocks). Example (MicroPython on the RP2350):
 
         spi = machine.SPI(0, baudrate=1_000_000, polarity=0, phase=0)
         cs = machine.Pin(CS_PIN, machine.Pin.OUT, value=1)
@@ -250,8 +251,8 @@ class SpiTransport:
 class SimTransport:
     """The cycle-accurate model (model/sim.py) behind the host SPI interface.
 
-    clocks_per_frame: chip clocks that pass per SPI frame (32 bits at SCK = f_clk/10,
-    plus CS gaps: about 340). device(chip) is called every clock and returns
+    clocks_per_frame: chip clocks that pass per SPI frame (default 340: 32 bits at SCK =
+    f_clk/10 plus CS gaps; at the recommended 2.5 MHz SCK on a 30 MHz clock it is about 400). device(chip) is called every clock and returns
     (pins_lo, uio_in): pins_lo = engine input pins 0..4 (ui[3..7]), uio_in = uio[7:0].
     It can read the chip outputs with chip.outputs() -> (uo, uio_out, uio_oe).
     """

@@ -17,7 +17,8 @@ from asm import assemble          # noqa: E402
 from sim import CFG_FIELDS, N_CFG_REGS  # noqa: E402
 from protocols import i2c_word, i2c_wired_and, I2CTarget  # noqa: E402
 
-NOP, WR_IMEM, WR_CFG, WR_TXF, RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG = range(10)
+NOP, WR_IMEM, WR_CFG, WR_TXF, RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG, WR_GLB, RD_GLB = range(12)
+G_FLAGS_SET, G_FLAGS_CLR, G_ERR = 2, 3, 4
 PROG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "programs")
 
 
@@ -53,7 +54,7 @@ class Host:
 
     async def start(self):
         d = self.dut
-        cocotb.start_soon(Clock(d.clk, 16, "ns").start())    # ~62.5 MHz
+        cocotb.start_soon(Clock(d.clk, 33334, "ps").start())  # ~30 MHz (sign-off clock, 33.333 ns)
         d.ena.value = 1
         d.uio_in.value = 0
         self._apply()
@@ -97,6 +98,26 @@ class Host:
         self._apply()
         await ClockCycles(clk, 6)
         return rx
+
+    async def partial_frame(self, nbits, word=0xFFFFFFFF):
+        """Clock only nbits of a frame, then raise CS (aborted frame)."""
+        clk = self.dut.clk
+        self.cs_n = 0
+        self._apply()
+        await ClockCycles(clk, 6)
+        for i in range(31, 31 - nbits, -1):
+            self.sck, self.mosi = 0, (word >> i) & 1
+            self._apply()
+            await ClockCycles(clk, self.half)
+            self.sck = 1
+            self._apply()
+            await ClockCycles(clk, self.half)
+        self.sck = 0
+        self._apply()
+        await ClockCycles(clk, 2)
+        self.cs_n = 1
+        self._apply()
+        await ClockCycles(clk, 6)
 
     async def read(self, cmd, eng=0, addr=0):
         await self.frame(cmd, eng, addr)
@@ -237,3 +258,34 @@ async def test_concurrent_three_engines_via_spi(dut):
     assert acks == [0, 0, 0, 0], f"acks={acks}"
     assert tgt.mem[0x08:0x0A] == bytes([0xC0, 0xDE])
     assert spi == [0xA5, 0x3C], f"spi={[hex(v) for v in spi]}"
+
+
+@cocotb.test()
+async def test_global_regs_via_spi(dut):
+    """Global register block over the real SPI port: FLAGS W1S/W1C, ERR (BAD_CMD for EXEC
+    to a running engine, SPI abort), status bit 12 in the MISO header, W1C."""
+    h = Host(dut)
+    await h.start()
+    await h.frame(WR_GLB, 0, G_FLAGS_SET, 0x5A)
+    assert await h.read(RD_GLB, 0, G_FLAGS_SET) == 0x5A
+    await h.frame(WR_GLB, 0, G_FLAGS_CLR, 0x0A)
+    assert await h.read(RD_GLB, 0, G_FLAGS_CLR) == 0x50
+    assert await h.read(RD_GLB, 0, G_ERR) == 0
+    # EXEC to an enabled engine is illegal: BAD_CMD (only checkable here, outside the model)
+    await h.frame(CTRL, 0, 0, 0b001)
+    await h.frame(EXEC, 0, 0, 0xA042)                 # nop
+    assert await h.read(RD_GLB, 0, G_ERR) == 1 << 7
+    await h.frame(CTRL, 0, 0, 0)
+    await h.frame(WR_GLB, 0, G_ERR, 0xFFFF)
+    assert await h.read(RD_GLB, 0, G_ERR) == 0
+    # a frame cut after 10 bits is discarded and sets SPI_ABORT; the next frame's MISO header
+    # (status snapshot) shows ERR_ANY in bit 12
+    await h.partial_frame(10)
+    rx = await h.frame(NOP)
+    assert rx & (1 << 12), f"status snapshot {rx & 0xFFFF:#06x}"
+    assert await h.read(RD_GLB, 0, G_ERR) == 1 << 3
+    assert await h.read(RD_STATUS) & (1 << 12)
+    await h.frame(WR_GLB, 0, G_ERR, 1 << 3)
+    assert await h.read(RD_GLB, 0, G_ERR) == 0
+    assert not (await h.frame(NOP)) & (1 << 12)
+    dut._log.info("global registers over SPI ok")

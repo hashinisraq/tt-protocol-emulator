@@ -237,23 +237,74 @@ original behaviour.
 
 | CMD | Name | Action |
 |---|---|---|
-| 0x1 | WR_IMEM | IMEM[ENG][ADDR] = DATA |
-| 0x2 | WR_CFG | CFG[ENG][ADDR] = DATA |
-| 0x3 | WR_TXF | push DATA into TX FIFO of ENG |
-| 0x4 | RD_RXF | pop RX FIFO of ENG (returned on next frame) |
-| 0x5 | RD_STATUS | [3:0] TX FIFO full, [7:4] RX FIFO not empty, [11:8] IRQ (per engine) |
-| 0x6 | CTRL | DATA[3:0] enable mask, [7:4] restart (PC←0, clear state) |
-| 0x7 | EXEC | force-execute DATA as one instruction on ENG (debug) |
-| 0x8 | STEP | advance ENG by one instruction while disabled (debug) |
-| 0x9 | RD_DBG | ADDR 0=PC, 1=X, 2=Y, 3=OSR, 4=ISR, 5=CRC, 6=FLAGS (returned on next frame) |
-
 | 0x0 | NOP | no operation (use it to collect read data) |
+| 0x1 | WR_IMEM | IMEM[ENG][ADDR] = DATA |
+| 0x2 | WR_CFG | CFG[ENG][ADDR[3:0]] = DATA (0..10; 11 reserved for pin ALLOW; 12..15 BAD_CMD) |
+| 0x3 | WR_TXF | push DATA into TX FIFO of ENG (refused when full: ERR.TXF_OVF) |
+| 0x4 | RD_RXF | pop RX FIFO of ENG (returned on next frame; empty: 0 and ERR.RXF_UDF) |
+| 0x5 | RD_STATUS | [3:0] TX FIFO full, [7:4] RX FIFO not empty, [11:8] IRQ (per engine), [12] ERR_ANY |
+| 0x6 | CTRL | DATA[3:0] enable mask, [7:4] restart (PC←0, clear state) |
+| 0x7 | EXEC | force-execute DATA as one instruction on ENG (debug; only while disabled, else BAD_CMD) |
+| 0x8 | STEP | advance ENG by one instruction while disabled (debug; while enabled: BAD_CMD) |
+| 0x9 | RD_DBG | ADDR[3:0] 0=PC, 1=X, 2=Y, 3=OSR, 4=ISR, 5=CRC, 6=FLAGS; 7, 8 read 0 (pin ownership, later); 9..15 BAD_CMD |
+| 0xA | WR_GLB | write global register ADDR[3:0] (table below) |
+| 0xB | RD_GLB | read global register ADDR[3:0] (returned on next frame) |
+| 0xC..0xF | - | invalid: BAD_CMD |
+
+Engine commands (WR_IMEM, WR_CFG, WR_TXF, RD_RXF, EXEC, STEP, RD_DBG) to an engine that
+does not exist set BAD_CMD and do nothing (reads return 0). Bad commands never change state
+other than ERR. ADDR bits above the ones a command decodes are ignored (aliases).
+
+Global registers (WR_GLB / RD_GLB):
+
+| ADDR | Name | Access | Notes |
+|---|---|---|---|
+| 0 | TS | R | timestamp, not implemented yet (reads 0); a write is BAD_CMD |
+| 1 | TS_DIV | R/W | not implemented yet: reads 0, writes ignored |
+| 2 | FLAGS | R, W1S | read FLAGS; write 1 to set flags |
+| 3 | FLAGS | R, W1C | read FLAGS; write 1 to clear flags |
+| 4 | ERR | R, W1C | sticky error bits, below |
+| 5 | PIN_CONFLICT | R/W1C | not implemented yet: reads 0, writes ignored |
+| 6 | IRQ | R/W1C | not implemented yet: reads 0, writes ignored |
+| 7 | IRQ_CFG | R/W | not implemented yet: reads 0, writes ignored |
+| 8 | TX_LEVEL | R | TX FIFO levels: engine e in bits [4e+2:4e]; a write is BAD_CMD |
+| 9 | RX_LEVEL | R | RX FIFO levels, same layout; a write is BAD_CMD |
+| 10..15 | - | - | reserved: reads 0, any access is BAD_CMD |
+
+Flag priority in one cycle: the host FLAGS write applies first, then engine flag writes in
+engine order (the highest engine wins), so an engine's set or clear of the same flag wins
+over the host's.
+
+ERR bits (engines 0..2): [2:0] TXF_OVF (host TX push refused, FIFO full), [3] SPI_ABORT
+(CS_N rose after 1..31 bits), [6:4] RXF_UDF (host RX pop of an empty FIFO), [7] BAD_CMD,
+[10:8] PUSH_DROP (noblock PUSH dropped a word; not reported if the engine is restarted in
+that cycle), [11] CONFLICT_ANY (read-only, 0 for now), [14:12] PIN_DENIED (0 for now),
+[15] reserved. Bits are sticky and write-one-to-clear; an error event in the same cycle as
+the clear wins. ERR_ANY (status bit 12) is the OR of bits [14:0].
 
 MISO during each frame: `[31:16]` read data of the **previous** frame's transaction,
 `[15:0]` status snapshot taken when CS_N falls (same layout as RD_STATUS).
 
-Timing: SCK ≤ clk/10; CS_N low ≥ 4 clk cycles before the first SCK edge;
-CS_N high ≥ 4 clk cycles between frames. A frame cut short by CS_N is discarded.
+A frame cut short by CS_N after 1..31 bits is discarded and sets ERR.SPI_ABORT.
+
+**Timing** (T = chip clock period; SCK, CS_N and MOSI pass 2-3 flop synchronizers, an edge
+is acted on 2-3 clocks after it arrives; derivation and formal plan in the frozen spec):
+
+| Parameter | Requirement | At 30 MHz (T = 33.33 ns) |
+|---|---|---|
+| SCK high time | ≥ 3T + t_dcd | ≥ 105 ns |
+| SCK low time | ≥ 4T + T_IO + t_su | ≥ 168.3 ns |
+| CS_N fall → first SCK rise (CS setup) | ≥ 6T | ≥ 200 ns |
+| Last SCK rise → CS_N rise (CS hold) | ≥ 3T | ≥ 100 ns |
+| CS_N high between frames | ≥ 4T | ≥ 133 ns |
+| MOSI | stable from the SCK rise until ≥ 2T + t_ap after it | covered by driving MOSI on the falling edge |
+
+T_IO = SCK input path + MISO clock-to-Q + MISO output path + board delay (budget 30 ns until
+measured on the hardened design); t_su = host MISO setup (budget 5 ns); t_dcd = rise/fall
+delay mismatch of the SCK input path (budget 5 ns); t_ap = synchronizer aperture (must be
+< T). Recommended SCK: **2.5 MHz at 50 % duty** (H = L = 200 ns, valid for T_IO up to
+61.7 ns). 3 MHz is only allowed when the SCK low time still meets 4T + T_IO + t_su with the
+measured T_IO, which a 50 % duty cycle does not (166.7 ns < 168.3 ns).
 
 ---
 

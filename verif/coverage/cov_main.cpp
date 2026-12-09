@@ -14,13 +14,14 @@ int main(int argc, char** argv) {
     auto top = std::make_unique<Vpe_core>(ctx.get());
     FILE* f = std::fopen(argc > 1 ? argv[1] : "trace.txt", "r");
     if (!f) { std::perror("trace"); return 1; }
-    unsigned rst, pins, uio, hv, cmd, eng, addr, data;
+    unsigned rst, pins, uio, hv, cmd, eng, addr, data, abort;
     long n = 0;
     top->clk = 0; top->eval();
-    while (std::fscanf(f, "%u %u %u %u %u %u %u %u", &rst, &pins, &uio, &hv, &cmd, &eng,
-                       &addr, &data) == 8) {
+    while (std::fscanf(f, "%u %u %u %u %u %u %u %u %u", &rst, &pins, &uio, &hv, &cmd, &eng,
+                       &addr, &data, &abort) == 9) {
         top->rst_n = rst; top->pin_in_lo = pins; top->uio_in = uio; top->h_valid = hv;
         top->h_cmd = cmd; top->h_eng = eng; top->h_addr = addr; top->h_data = data;
+        top->h_abort = abort;
         top->clk = 0; top->eval();
         top->clk = 1; top->eval();
         ++n;

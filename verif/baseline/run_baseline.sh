@@ -4,7 +4,7 @@
 #
 # Reproduce the local regression baseline (see verif/baseline/BASELINE.md).
 #   bash verif/baseline/run_baseline.sh                 # everything except coverage, sigrok
-#   COVERAGE=1 SIGROK=1 bash verif/baseline/run_baseline.sh
+#   RUN_COVERAGE=1 RUN_SIGROK=1 bash verif/baseline/run_baseline.sh
 #   OUT=/some/dir bash verif/baseline/run_baseline.sh   # log directory (default /tmp/protoemu_baseline)
 # Needs: python3 + cocotb 2.1.0 + pytest 8.4.2 (test/requirements.txt), Icarus Verilog,
 #        yosys + yosys-smtbmc + z3 (a recent z3: 4.8.12 crashes on the engine proof),
@@ -44,7 +44,7 @@ step playground_xcheck python3 playground/crosscheck.py 300
 step formal            bash verif/formal/run_formal.sh
 step lint              verilator --lint-only -Wall -Wno-DECLFILENAME -Isrc --top-module tt_um_hashinisraq_protoemu \
                          src/project.v src/pe_host_spi.v src/pe_core.v src/pe_engine.v
-[ "${COVERAGE:-0}" = 1 ] && step coverage bash verif/coverage/run_coverage.sh
-[ "${SIGROK:-0}" = 1 ]   && step sigrok   python3 verif/sigrok/run_sigrok.py
+[ "${RUN_COVERAGE:-0}" = 1 ] && step coverage bash verif/coverage/run_coverage.sh
+[ "${RUN_SIGROK:-0}" = 1 ]   && step sigrok   python3 verif/sigrok/run_sigrok.py
 echo "failures: $fails"
 exit $fails

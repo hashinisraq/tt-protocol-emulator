@@ -40,7 +40,7 @@ Reference point for every later change. Nothing in `src/`, `model/sim.py`, `mode
 | Lint | `verilator --lint-only -Wall -Wno-DECLFILENAME ...` | clean (only `DECLFILENAME`: the template file name `project.v`) | - |
 | sigrok decoding | `python3 verif/sigrok/run_sigrok.py` | 23 of 25 matched, 2 decoder limits, 0 failed | 284 s |
 
-One command for all of the above: `bash verif/baseline/run_baseline.sh` (`COVERAGE=1 SIGROK=1` for the slow ones).
+One command for all of the above: `bash verif/baseline/run_baseline.sh` (`RUN_COVERAGE=1 RUN_SIGROK=1` for the slow ones; plain `COVERAGE` would switch on cocotb's Python coverage).
 
 Not re-run in Step 0:
 - **Mutation testing** (`verif/mutation/mutate.py`, several hours on 2 cores). Committed result: 180 of 194 valid mutants killed (92.8 %), `verif/mutation/results.json`. Re-run at the end of implementation (regression stage R2).
@@ -118,7 +118,9 @@ solver crash, not a counterexample). Use a recent z3.
 3. Post-route utilisation is 47.98 %, not 44.3 % as in the README. The PPA headroom
    estimates in the frozen spec were based on 44.3 %; with the same added cells the expected
    result is about 50-51 %.
-4. `info.yaml` `clock_hz` (60 MHz) does not match the 30 MHz sign-off.
+4. `info.yaml` `clock_hz` (60 MHz) does not match the 30 MHz sign-off. Fixed after the
+   baseline in a separate configuration commit (`clock_hz` 30000000, top-level testbench clock
+   33.334 ns); the tag `baseline-step0` keeps the original configuration.
 5. `verif/formal/run_formal.sh` and `verif/coverage/run_coverage.sh` are not executable in
    git (mode 100644); run them with `bash`.
 6. `verif/i2c_rtl` cannot run from the repository (testbench files not tracked).

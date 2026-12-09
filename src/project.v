@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Hashin Israq
  * SPDX-License-Identifier: Apache-2.0
  *
- * Programmable protocol emulator: 2 pin engines + host SPI target.
+ * Programmable protocol emulator: 3 pin engines + host SPI target.
  * (pe_core is parameterized; N=4 does not fit 8x4 tiles at 60% placement density.)
  * Pinout:
  *   ui[0]  HOST_SCK    ui[1] HOST_CS_N   ui[2] HOST_MOSI   uo[7] HOST_MISO
@@ -23,7 +23,7 @@ module tt_um_hashinisraq_protoemu (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  wire        h_valid;
+  wire        h_valid, h_abort;
   wire [3:0]  h_cmd, h_eng;
   wire [7:0]  h_addr;
   wire [15:0] h_data, h_rdata, h_status;
@@ -41,6 +41,7 @@ module tt_um_hashinisraq_protoemu (
     .h_eng    (h_eng),
     .h_addr   (h_addr),
     .h_data   (h_data),
+    .spi_abort(h_abort),
     .h_rdata  (h_rdata),
     .status   (h_status)
   );
@@ -59,10 +60,12 @@ module tt_um_hashinisraq_protoemu (
     .h_eng     (h_eng),
     .h_addr    (h_addr),
     .h_data    (h_data),
+    .h_abort   (h_abort),
     .h_rdata   (h_rdata),
     .h_status  (h_status),
     .dbg_flat  (),
-    .flags     ()
+    .flags     (),
+    .err       ()
   );
   /* verilator lint_on PINCONNECTEMPTY */
 
