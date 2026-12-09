@@ -5,7 +5,7 @@ project:
   discord:      "hashinisraq"
   description:  "Programmable pin engines that run UART/SPI/I2C and other protocols in firmware"
   language:     "Verilog"
-  clock_hz:     60000000
+  clock_hz:     30000000
 
   # How many tiles your design occupies? A single tile is about 202x155 uM.
   tiles: "8x4"
