@@ -176,3 +176,25 @@ cost) remains the evidence for the incremental logic cost. No setup or hold viol
 run; worst hold slack +0.096 ns (fast corner, Step 1) vs +0.110 ns (baseline). Design-rule
 violations (max slew/cap/fanout) exist in every run and are dominated by the host-bus and
 reset trees; they are LibreLane warnings, not timing failures, and precheck passes.
+
+## Comparison reference and pinned toolchain
+
+Step 1 is approved. Reference for every later routed comparison: commit `d176db7`, tag
+`step1-approved`, CI run 48365034930. Later runs use the same toolchain, pinned in
+`.github/workflows/*.yaml` instead of the moving `ttihp27a` tag:
+
+| Component | Pinned to |
+|---|---|
+| tt-gds-action | `715292c32fb10dbb8efe8e4378e66828e6977c05` (LibreLane 3.1.0rc1, chosen inside the action) |
+| tt-support-tools (`tools-ref`) | `86656d938f82c9a21c704294be885e0d21d8b136` |
+| IHP sg13cmos5l PDK | `e73adb4045731ddec21634146d536380057f6a26` (hard-coded in the pinned action, installed by ciel) |
+
+The baseline run 47978502356 used the older action `c3bc88b` (LibreLane 3.1.0.dev8); the
+like-for-like baseline is the re-run 48361191246 on the same toolchain as Step 1.
+
+## Tracked items (re-checked at every step)
+
+| Item | Step 1 value | Watch for |
+|---|---|---|
+| Fast-corner worst hold slack | +0.096 ns (baseline +0.110 ns) | any drop toward 0; report the worst hold path endpoints each step |
+| Max-fanout pins on host write-decode buffers that include `ERR[0]` / `ERR[2]` | 3 pins, fanout 9 against limit 8 | count and fanout of these pins, and any new decode-net fanout pins caused by the step's registers |
