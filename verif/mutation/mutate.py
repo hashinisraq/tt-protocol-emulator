@@ -6,6 +6,10 @@ suites notice it.
     python3 verif/mutation/mutate.py --list            # show the mutant sites
     python3 verif/mutation/mutate.py -j 2              # run (results in results.json)
     python3 verif/mutation/mutate.py --report          # summary table
+    python3 verif/mutation/mutate.py --changed baseline-step0 -j 2
+        every site on lines of pe_engine.v / pe_core.v added or changed since the given git
+        ref (results in results_changed.json; stage 1 adds the global-register and
+        pin-ownership tests)
 
 Each mutant changes one operator or constant on one line of src/pe_engine.v, pe_core.v or
 pe_host_spi.v. Engine and core mutants run the lockstep suite (verif/, RTL compared with the
@@ -31,6 +35,7 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 SRC = os.path.join(ROOT, "src")
 WORK = os.environ.get("MUT_WORK", "/tmp/protoemu_mut")
 RESULTS = os.path.join(HERE, "results.json")
+CHANGED_REF = None                    # set by --changed
 FILES = {"pe_engine.v": 150, "pe_core.v": 25, "pe_host_spi.v": 25}   # sample size per file
 
 SWAPS = [(" == ", " != "), (" != ", " == "), (" && ", " || "), (" || ", " && "),
@@ -42,6 +47,20 @@ FAST_TESTS = ["test_random_lockstep", "test_flags_and_debug", "test_i2c_controll
               "test_spi_modes_with_cs", "test_usb_ls_tx", "test_can", "test_fifo_edge_cases",
               "test_linecode_usb_hdlc_manchester", "test_linecode_can_destuff",
               "test_onewire_read_rom", "test_crc8_smbus"]
+CHANGED_TESTS = ["test_global_regs_reset_flags_levels", "test_global_flag_priority",
+                 "test_global_bad_cmd", "test_global_err_w1c_and_push_drop",
+                 "test_random_global", "test_pin_scenarios", "test_random_pins"]
+
+
+def changed_lines(fname):
+    """1-based line numbers of fname (current) added or changed since CHANGED_REF."""
+    out = subprocess.run(["git", "-C", ROOT, "diff", "-U0", CHANGED_REF, "--", "src/" + fname],
+                         capture_output=True, text=True, check=True).stdout
+    keep = set()
+    for m in re.finditer(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", out, re.M):
+        start, n = int(m.group(1)), int(m.group(2) or 1)
+        keep.update(range(start, start + n))
+    return keep
 CONST = re.compile(r"(\d+)'d(\d+)")
 
 
@@ -96,6 +115,12 @@ def plan():
     muts = []
     for f, n in FILES.items():
         s, _ = sites(f)
+        if CHANGED_REF:                      # every site on a changed line, no sampling
+            if f == "pe_host_spi.v":
+                continue
+            keep = changed_lines(f)
+            s = [x for x in s if x[0] + 1 in keep]
+            n = len(s)
         pick = sorted(rng.sample(range(len(s)), min(n, len(s))))
         for k in pick:
             ln, col, old, new = s[k]
@@ -131,7 +156,9 @@ def run_suite(m, d, seeds, timeout):
                "SIM_BUILD=" + build, "N=3", "SEEDS=%d" % seeds, "CYCLES=2000",
                "COCOTB_RESULTS_FILE=" + os.path.join(d, "results.xml")]
         if seeds < 40:                       # stage 1: fast subset; stage 2: whole suite
-            cmd.append("TESTCASE=" + ",".join(FAST_TESTS))
+            cmd.append("TESTCASE=" + ",".join(
+                (["test_random_lockstep", "test_flags_and_debug"] + CHANGED_TESTS)
+                if CHANGED_REF else FAST_TESTS))
     env = dict(os.environ, COCOTB_RESULTS_FILE=os.path.join(d, "results.xml"), PWD=cwd)
     t0 = time.time()
     try:
@@ -152,6 +179,8 @@ def run_suite(m, d, seeds, timeout):
 
 
 def run_one(m, seeds=6, timeout=150):
+    if CHANGED_REF:
+        timeout = max(timeout, 900)          # larger stage-1 subset
     d = os.path.join(WORK, re.sub(r"[^\w]", "_", m["id"]) + "_s%d" % seeds)
     shutil.rmtree(d, ignore_errors=True)
     m["mutated_line"] = make_src(m, d)
@@ -166,7 +195,12 @@ def main():
     ap.add_argument("--report", action="store_true")
     ap.add_argument("-j", type=int, default=2)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--changed", metavar="GIT_REF")
     a = ap.parse_args()
+    global CHANGED_REF, RESULTS
+    if a.changed:
+        CHANGED_REF = a.changed
+        RESULTS = os.path.join(HERE, "results_changed.json")
     muts = plan()
     if a.limit:
         muts = muts[:a.limit]
@@ -208,7 +242,7 @@ def main():
         d = os.path.join(WORK, "formal_" + re.sub(r"[^\w]", "_", r["id"]))
         shutil.rmtree(d, ignore_errors=True)
         make_src(r, d)
-        p = subprocess.run([os.path.join(ROOT, "verif", "formal", "run_formal.sh")],
+        p = subprocess.run(["bash", os.path.join(ROOT, "verif", "formal", "run_formal.sh")],
                            capture_output=True, text=True, timeout=3600,
                            env=dict(os.environ, SRC=d, OUT=os.path.join(d, "fb")))
         r["formal"] = "fails" if p.returncode else "passes"
