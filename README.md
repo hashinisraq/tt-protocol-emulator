@@ -124,6 +124,11 @@ Flexibility highlights:
 | `uo[6:0]` | engine pins 5–11 (outputs) |
 | `uio[7:0]` | engine pins 12–19 (bidirectional, open-drain capable) |
 
+Any engine can drive any engine pin. The host controls who may: each engine has an ALLOW
+mask (config register 11, every pin allowed after reset), and a CTRL write can release an
+engine's pins. Two engines owning the same pin are latched in PIN_CONFLICT, and a drive outside
+ALLOW sets PIN_DENIED in ERR. Details: [docs/isa.md](docs/isa.md) section 9.4.
+
 ## Repository layout
 
 | Path | Contents |
@@ -144,17 +149,17 @@ Full write-up: [docs/verification.md](docs/verification.md).
 
 | Layer | Result |
 |---|---|
-| Golden model (`model/sim.py`) vs independent reference devices (`model/protocols.py`) | 46 protocol and feature tests, 13 global-register tests, golden program manifest (44 programs, 540 words) |
-| RTL lockstep: pins, flags, ERR, host reads and every engine register compared **every clock** | 30 directed tests, 0 mismatches |
-| Constrained random lockstep (random programs, configs, pins, host traffic, line coder) | 100 seeds x 4,000 cycles, plus 8 seeds x 3,000 cycles with global-register traffic, invalid commands and SPI aborts; 0 mismatches |
-| Full chip over the SPI host port, RTL and **gate level** | 5 tests incl. 3 protocols on 3 engines at once and the global registers |
-| **Formal proofs** (Yosys + Z3, k-induction, unbounded): host port frame decode and abort, FIFO order and limits, line-coder stuffing, pin ownership, flags, ERR / BAD_CMD / global register reads | 3 of 3 proved |
-| **Code coverage** (Verilator, whole lockstep suite) | line 99-100 %, branch 97-100 %, toggle 93-96 % (uncovered: BAD_CMD for EXEC/STEP to a running engine, tested at the SPI level; ERR bits reserved for later features) |
+| Golden model (`model/sim.py`) vs independent reference devices (`model/protocols.py`) | 46 protocol and feature tests, 13 global-register tests, 15 pin-ownership tests, golden program manifest (44 programs, 540 words) |
+| RTL lockstep: pins, flags, ERR, PIN_CONFLICT, raw pin ownership of every engine, host reads and every engine register compared **every clock** | 31 directed tests (one replays all 15 pin-ownership scenarios), 0 mismatches |
+| Constrained random lockstep (random programs, configs, pins, host traffic, line coder) | 100 seeds x 4,000 cycles, plus 8 seeds x 3,000 cycles with global-register traffic, invalid commands and SPI aborts, plus 8 seeds x 3,000 cycles with random ALLOW, releases and conflict / error clears; 0 mismatches |
+| Full chip over the SPI host port, RTL and **gate level** | 6 tests incl. 3 protocols on 3 engines at once, the global registers and pin ownership |
+| **Formal proofs** (Yosys + Z3, k-induction, unbounded): host port frame decode and abort, FIFO order and limits, line-coder stuffing, pin ownership (ALLOW masking, release, PIN_CONFLICT, PIN_DENIED, raw readback), flags, ERR / BAD_CMD / global register reads | 3 of 3 proved |
+| **Code coverage** (Verilator, whole lockstep suite) | line 99-100 %, branch 97-100 %, toggle 90-95 % (uncovered: BAD_CMD for EXEC/STEP to a running engine, tested at the SPI level; bits that are constant by design, such as ownership of the input-only pins 0..4 and ERR bits 11 and 15) |
 | **Mutation testing**: one bug inserted at a time, do the tests notice? | 180 of 194 valid mutants killed (92.8 %); all 14 survivors checked by hand: no visible effect |
 | **Independent decoding** with sigrok (shares no code with this project) | 23 of 25 cases, 2 decoder limits |
 | Third-party RTL: I2C program vs OpenCores `i2cSlave` over host SPI | passes (local check, source not redistributed) |
 | Host driver (`host/`) on the model behind the SPI frame protocol | 8 tests incl. all examples |
-| Browser playground model (`playground/emu.js`) vs Python model: random programs and configs, plus every host command (global registers, invalid commands, W1C, each error) through the same cycle function | 406 scenarios (300 random, 100 random host-command, 6 directed), 333,764 clocks, 0 mismatches |
+| Browser playground model (`playground/emu.js`) vs Python model: random programs and configs, plus every host command (global registers, pin ownership, invalid commands, W1C, each error) through the same cycle function | 421 scenarios (300 random, 100 random host-command, 21 directed), 334,097 clocks, 0 mismatches |
 | Verilator `-Wall` lint | clean |
 
 ## How to run

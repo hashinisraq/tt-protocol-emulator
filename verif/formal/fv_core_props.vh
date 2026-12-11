@@ -10,26 +10,65 @@
 
   integer fp, fe, fh;
   reg fc_higher;
-  // Pin ownership: a pin shows the value of the highest-numbered engine that owns it,
-  // and is low / not driven when no engine owns it.
+  // Effective ownership, re-derived from the spec (docs/isa.md 9.4): raw ownership AND the
+  // engine's ALLOW bit for the pin; pins 0..4 never.
+  function fc_eff;
+    input [20*N-1:0] own; input [15*N-1:0] alw; input integer eng; input integer pin;
+    begin
+      fc_eff = own[20*eng + pin] && pin >= 5 && alw[15*eng + pin - 5];
+    end
+  endfunction
+  // F_RESOLVE_VAL / F_RESOLVE_OE (independently): a pin shows the value (OE) of the highest
+  // engine that effectively owns its value (OE), and is low / not driven when none does.
   always @* if (fc_ok) begin
     for (fp = 0; fp < 20; fp = fp + 1) begin
       for (fe = 0; fe < N; fe = fe + 1) begin
         fc_higher = 1'b0;
-        for (fh = fe + 1; fh < N; fh = fh + 1) fc_higher = fc_higher | e_out_own[20*fh + fp];
-        if (e_out_own[20*fe + fp] && !fc_higher) assert (pin_val[fp] == e_out_val[20*fe + fp]);
+        for (fh = fe + 1; fh < N; fh = fh + 1) fc_higher = fc_higher | fc_eff(e_out_own, e_allow, fh, fp);
+        if (fc_eff(e_out_own, e_allow, fe, fp) && !fc_higher) assert (pin_val[fp] == e_out_val[20*fe + fp]);
         fc_higher = 1'b0;
-        for (fh = fe + 1; fh < N; fh = fh + 1) fc_higher = fc_higher | e_oe_own[20*fh + fp];
-        if (e_oe_own[20*fe + fp] && !fc_higher) assert (pin_oe[fp] == e_oe_val[20*fe + fp]);
+        for (fh = fe + 1; fh < N; fh = fh + 1) fc_higher = fc_higher | fc_eff(e_oe_own, e_allow, fh, fp);
+        if (fc_eff(e_oe_own, e_allow, fe, fp) && !fc_higher) assert (pin_oe[fp] == e_oe_val[20*fe + fp]);
       end
       fc_higher = 1'b0;
-      for (fe = 0; fe < N; fe = fe + 1) fc_higher = fc_higher | e_out_own[20*fe + fp];
-      if (!fc_higher) assert (!pin_val[fp]);
+      for (fe = 0; fe < N; fe = fe + 1) fc_higher = fc_higher | fc_eff(e_out_own, e_allow, fe, fp);
+      if (!fc_higher) assert (!pin_val[fp]);           // F_EFF: nothing outside ALLOW shows
       fc_higher = 1'b0;
-      for (fe = 0; fe < N; fe = fe + 1) fc_higher = fc_higher | e_oe_own[20*fe + fp];
-      if (!fc_higher) assert (!pin_oe[fp]);
+      for (fe = 0; fe < N; fe = fe + 1) fc_higher = fc_higher | fc_eff(e_oe_own, e_allow, fe, fp);
+      if (!fc_higher) assert (!pin_oe[fp]);            // uio_oe only for an effective OE owner
     end
   end
+
+  // F_CONF_NEXT: PIN_CONFLICT[k] (pin 5+k) latches 2+ effective value owners (pins 5..19) or
+  // 2+ effective OE owners (pins 12..19 only); a conflict present before the edge wins over
+  // the W1C; writing 0 changes nothing. CONFLICT_ANY = |PIN_CONFLICT, read-only.
+  reg [14:0] fc_cond;
+  integer fc_nv, fc_no;
+  always @* begin
+    fc_cond = 15'h0;
+    for (fp = 5; fp < 20; fp = fp + 1) begin
+      fc_nv = 0; fc_no = 0;
+      for (fe = 0; fe < N; fe = fe + 1) begin
+        fc_nv = fc_nv + fc_eff(e_out_own, e_allow, fe, fp);
+        fc_no = fc_no + fc_eff(e_oe_own, e_allow, fe, fp);
+      end
+      fc_cond[fp - 5] = fc_nv >= 2 || (fp >= 12 && fc_no >= 2);
+    end
+  end
+  wire [14:0] fc_cw1c = (h_valid && h_cmd == 4'd10 && h_addr[3:0] == 4'd5) ? h_data[14:0] : 15'h0;
+  always @(posedge clk) if (fc_ok && $past(fc_ok)) begin
+    // the condition uses registered ownership and ALLOW, so a conflict created at edge t (by a
+    // drive or by an ALLOW write over existing raw ownership) is latched exactly at edge t+1
+    assert (conf_q == (($past(conf_q) & ~$past(fc_cw1c)) | $past(fc_cond)));
+    // a denied drive always reaches ERR, also when the engine is restarted or released in
+    // that cycle and when the host clears ERR in that cycle
+    for (fe = 0; fe < N && fe < 3; fe = fe + 1)
+      if ($past(e_pin_denied[fe])) assert (err_q[12 + fe]);
+  end
+  // engine pin_release is CTRL[8+g] for engines 0..2 only
+  always @* if (fc_ok)
+    for (fe = 0; fe < N; fe = fe + 1)
+      assert (e_release[fe] == (fe < 3 && h_valid && h_cmd == 4'd6 && h_data[8 + fe]));
 
   // Flags: a flag written by an engine takes that value next cycle unless a higher engine
   // writes the same flag in the same cycle; a host W1S / W1C applies only to flags no engine
@@ -92,6 +131,7 @@
       fb_set[fe]     = e_txf_rej[fe];
       fb_set[4 + fe] = h_valid && h_cmd == 4'd4 && h_eng == fe && !e_rxf_nempty[fe];
       fb_set[8 + fe] = e_push_drop[fe] && !(h_valid && h_cmd == 4'd6 && h_data[4 + fe]);
+      fb_set[12 + fe] = e_pin_denied[fe];
     end
     fb_set[3] = h_abort;
     fb_set[7] = fb_bad;
@@ -103,17 +143,23 @@
     assert (err_q == (($past(err_q) & ~$past(fb_w1c)) | $past(fb_set)));
   end
   always @* if (fc_ok) begin
-    assert (err_q[15:11] == 5'h0);                  // CONFLICT_ANY, PIN_DENIED: not yet
-    assert (h_status[12] == |err_q[14:0]);          // ERR_ANY
+    assert (err_q[15] == 1'b0 && err_q[11] == 1'b0); // bit 11 is not stored (mirror)
+    assert (h_status[12] == (|err_q[14:0] || |conf_q));   // ERR_ANY includes CONFLICT_ANY
     assert (h_status[15:13] == 3'h0);
     if (h_valid && h_cmd == 4'd11) begin            // RD_GLB, pre-edge values
       case (fa)
         4'd2, 4'd3: assert (h_rdata == {8'h0, flags_q});
-        4'd4:       assert (h_rdata == err_q);
+        4'd4:       assert (h_rdata == (err_q | {4'h0, |conf_q, 11'h0}));
+        4'd5:       assert (h_rdata == {1'b0, conf_q});
         4'd8, 4'd9: assert (h_rdata[15:12] == 4'h0 && h_rdata[3] == 1'b0 && h_rdata[7] == 1'b0
                             && h_rdata[11] == 1'b0);
         default:    assert (h_rdata == 16'h0);
       endcase
     end
-    if (h_valid && h_cmd == 4'd9 && h_eng < N && fa >= 4'd7) assert (h_rdata == 16'h0);
+    // RD_DBG 7 / 8: raw ownership of the addressed engine, not masked by ALLOW
+    if (h_valid && h_cmd == 4'd9 && h_eng < N && fa == 4'd7)
+      assert (h_rdata == {1'b0, e_out_own[20*h_eng[1:0] + 5 +: 15]});
+    if (h_valid && h_cmd == 4'd9 && h_eng < N && fa == 4'd8)
+      assert (h_rdata == {8'h0, e_oe_own[20*h_eng[1:0] + 12 +: 8]});
+    if (h_valid && h_cmd == 4'd9 && h_eng < N && fa >= 4'd9) assert (h_rdata == 16'h0);
   end

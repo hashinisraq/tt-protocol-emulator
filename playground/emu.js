@@ -161,16 +161,19 @@
     pull_thresh: [5, 0, 5], push_thresh: [5, 5, 5], wrap_bottom: [6, 0, 5], wrap_top: [6, 5, 5],
     crc_poly: [7, 0, 16], crc_init: [8, 0, 16], crc_width: [9, 0, 5], crc_reflect: [9, 5, 1], crc_snoop_in: [9, 6, 1],
     linecode: [10, 0, 2], stuff_n: [10, 2, 4], stuff_any: [10, 6, 1], lc_diff: [10, 7, 1],
+    allow: [11, 0, 15],
   };
-  const N_CFG_REGS = 11;
+  const N_CFG_REGS = 12, ALLOW_RESET = 0x7FFF, PIN_LO = 5;
   // Host commands and global registers (docs/isa.md section 9), same as model/sim.py
   const WR_IMEM = 1, WR_CFG = 2, WR_TXF = 3, RD_RXF = 4, RD_STATUS = 5, CTRL = 6, EXEC = 7,
         STEP = 8, RD_DBG = 9, WR_GLB = 10, RD_GLB = 11;
   const ENGINE_CMDS = [WR_IMEM, WR_CFG, WR_TXF, RD_RXF, EXEC, STEP, RD_DBG];
   const PRE_CMDS = [RD_RXF, RD_STATUS, RD_DBG, RD_GLB, EXEC, STEP];
-  const G_TS = 0, G_FLAGS_SET = 2, G_FLAGS_CLR = 3, G_ERR = 4, G_TX_LEVEL = 8, G_RX_LEVEL = 9;
+  const G_TS = 0, G_FLAGS_SET = 2, G_FLAGS_CLR = 3, G_ERR = 4, G_PIN_CONFLICT = 5,
+        G_TX_LEVEL = 8, G_RX_LEVEL = 9;
   const G_READ_ONLY = [G_TS, G_TX_LEVEL, G_RX_LEVEL];
-  const ERR_TXF_OVF = 0, ERR_SPI_ABORT = 3, ERR_RXF_UDF = 4, ERR_BAD_CMD = 7, ERR_PUSH_DROP = 8;
+  const ERR_TXF_OVF = 0, ERR_SPI_ABORT = 3, ERR_RXF_UDF = 4, ERR_BAD_CMD = 7, ERR_PUSH_DROP = 8,
+        ERR_CONFLICT_ANY = 11, ERR_PIN_DENIED = 12;
   const ERR_W1C_MASK = 0x77FF, ERR_ENGINES = 3;
   const bitrev16 = v => { let r = 0; for (let i = 0; i < 16; i++) r |= ((v >> i) & 1) << (15 - i); return r; };
 
@@ -178,7 +181,7 @@
     constructor(idx, chip) {
       this.idx = idx; this.chip = chip;
       this.imem = new Array(32).fill(0);
-      this.regs = new Array(N_CFG_REGS).fill(0); this.regs[0] = 1;
+      this.regs = new Array(N_CFG_REGS).fill(0); this.regs[0] = 1; this.regs[11] = ALLOW_RESET;
       this.enabled = false; this.pending = null; this.txf = []; this.rxf = [];
       this.restart();
     }
@@ -411,13 +414,41 @@
       this.out_val = mk(0); this.out_own = mk(false); this.oe_val = mk(0); this.oe_own = mk(false);
       this.ncycle = 0;
       this.err = 0; this.err_pending = 0; this.host_flag_op = null; this.in_cycle = false;
+      this.pin_conflict = 0; this.conf_pending = 0;      // PIN_CONFLICT, bit k = pin 5 + k
     }
     errEvent(base, eng) {
       if (eng === undefined) this.err_pending |= 1 << base;
       else if (eng < ERR_ENGINES) this.err_pending |= 1 << (base + eng);
     }
-    errCommit() { this.err |= this.err_pending; this.err_pending = 0; }
-    errAny() { return (this.err & 0x7FFF) ? 1 : 0; }
+    errCommit() {
+      this.err |= this.err_pending; this.err_pending = 0;
+      this.pin_conflict |= this.conf_pending; this.conf_pending = 0;
+    }
+    errValue() { return this.err | ((this.pin_conflict ? 1 : 0) << ERR_CONFLICT_ANY); }
+    errAny() { return (this.errValue() & 0x7FFF) ? 1 : 0; }
+    // pin ownership (docs/isa.md 9.4): effective = raw ownership AND ALLOW (pins 5..19)
+    allowed(e, p) { return p >= PIN_LO && !!((this.eng[e].regs[11] >> (p - PIN_LO)) & 1); }
+    effOwn(e, p, oe) { return (oe ? this.oe_own : this.out_own)[e][p] && this.allowed(e, p); }
+    conflicts() {
+      let c = 0;
+      for (let p = PIN_LO; p < NPINS; p++) {
+        let nv = 0, no = 0;
+        for (let e = 0; e < this.n; e++) { nv += this.effOwn(e, p, false) ? 1 : 0; if (p >= 12) no += this.effOwn(e, p, true) ? 1 : 0; }
+        if (nv >= 2 || no >= 2) c |= 1 << (p - PIN_LO);
+      }
+      return c;
+    }
+    rawOwn(e, oe) {
+      let v = 0;
+      if (oe) for (let k = 0; k < 8; k++) v |= (this.oe_own[e][12 + k] ? 1 : 0) << k;
+      else for (let k = 0; k < 15; k++) v |= (this.out_own[e][PIN_LO + k] ? 1 : 0) << k;
+      return v;
+    }
+    release(e) {
+      for (let p = 0; p < NPINS; p++) {
+        this.out_val[e][p] = 0; this.oe_val[e][p] = 0; this.out_own[e][p] = false; this.oe_own[e][p] = false;
+      }
+    }
     levels(which) {
       let v = 0;
       this.eng.slice(0, 4).forEach((e, i) => { v |= Math.min((which === "tx" ? e.txf : e.rxf).length, 7) << (4 * i); });
@@ -427,6 +458,7 @@
     drive(e, base, count, value, dirs) {
       for (let k = 0; k < Math.min(count, 16); k++) {
         const p = (base + k) % NPINS;
+        if (p >= PIN_LO && !this.allowed(e, p)) this.errEvent(ERR_PIN_DENIED, e);   // raw still updated
         if (dirs) { this.oe_val[e][p] = (value >> k) & 1; this.oe_own[e][p] = true; }
         else { this.out_val[e][p] = (value >> k) & 1; this.out_own[e][p] = true; }
       }
@@ -434,8 +466,8 @@
     resolved() {
       const val = new Array(NPINS).fill(0), oe = new Array(NPINS).fill(0);
       for (let p = 0; p < NPINS; p++) {
-        for (let e = this.n - 1; e >= 0; e--) if (this.out_own[e][p]) { val[p] = this.out_val[e][p]; break; }
-        for (let e = this.n - 1; e >= 0; e--) if (this.oe_own[e][p]) { oe[p] = this.oe_val[e][p]; break; }
+        for (let e = this.n - 1; e >= 0; e--) if (this.effOwn(e, p, false)) { val[p] = this.out_val[e][p]; break; }
+        for (let e = this.n - 1; e >= 0; e--) if (this.effOwn(e, p, true)) { oe[p] = this.oe_val[e][p]; break; }
       }
       return [val, oe];
     }
@@ -449,6 +481,7 @@
     flagWrite(idx, v) { if (v) this.flags_d |= 1 << idx; else this.flags_d &= ~(1 << idx); }
     step(ui_in = 0, uio_in = 0, commit = true) {
       const [val] = this.resolved(), raw = new Array(NPINS).fill(0);
+      this.conf_pending = this.conflicts();            // pre-edge ownership and ALLOW
       for (let k = 0; k < 5; k++) raw[k] = (ui_in >> (3 + k)) & 1;
       for (let k = 0; k < 7; k++) raw[5 + k] = val[5 + k];
       for (let k = 0; k < 8; k++) raw[12 + k] = (uio_in >> k) & 1;
@@ -493,8 +526,8 @@
       const a = addr & 15;
       if (cmd === WR_IMEM) e.imem[addr & 31] = data & MASK16;
       else if (cmd === WR_CFG) {
-        if (a < N_CFG_REGS) e.regs[a] = data & MASK16;
-        else if (a >= 12) bad();
+        if (a < N_CFG_REGS) e.regs[a] = data & (a === 11 ? 0x7FFF : MASK16);
+        else bad();
       } else if (cmd === WR_TXF) {
         if (e.txf.length < FIFO_DEPTH) e.txf.push(data & MASK16);
         else this.errEvent(ERR_TXF_OVF, eng);
@@ -515,6 +548,7 @@
             en.restart();
             if (i < ERR_ENGINES) this.err_pending &= ~(1 << (ERR_PUSH_DROP + i));
           }
+          if (i < ERR_ENGINES && ((data >> (8 + i)) & 1)) this.release(i);   // release wins
           en.enabled = !!((data >> i) & 1);
         });
       } else if (cmd === EXEC) {
@@ -525,11 +559,13 @@
         e.pending = ["step", 0];
       } else if (cmd === RD_DBG) {
         if (a >= 9) { bad(); return 0; }
-        return [e.pc, e.x, e.y, e.osr, e.isr, e.crcValue(), this.flags_q, 0, 0][a];
+        if (a === 7 || a === 8) return this.rawOwn(eng, a === 8);      // raw, not ALLOW-masked
+        return [e.pc, e.x, e.y, e.osr, e.isr, e.crcValue(), this.flags_q][a];
       } else if (cmd === RD_GLB) {
         if (a >= 10) { bad(); return 0; }
         if (a === G_FLAGS_SET || a === G_FLAGS_CLR) return this.flags_q;
-        if (a === G_ERR) return this.err;
+        if (a === G_ERR) return this.errValue();
+        if (a === G_PIN_CONFLICT) return this.pin_conflict;
         if (a === G_TX_LEVEL) return this.levels("tx");
         if (a === G_RX_LEVEL) return this.levels("rx");
         return 0;
@@ -541,6 +577,7 @@
             this.flags_q = a === G_FLAGS_SET ? (this.flags_q | v) : (this.flags_q & ~v);
           }
         } else if (a === G_ERR) this.err &= ~(data & ERR_W1C_MASK);
+        else if (a === G_PIN_CONFLICT) this.pin_conflict &= ~(data & 0x7FFF);
       }
       return 0;
     }

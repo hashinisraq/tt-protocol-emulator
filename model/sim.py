@@ -10,7 +10,11 @@ Timing rules modelled here (RTL must follow):
   * Delay ticks start after the instruction completes (not while stalled).
   * FLAGS written in cycle c are visible to all engines in cycle c+1;
     if engines write the same flag in one cycle, the higher engine index wins.
-  * Pin conflicts: the highest engine index that has ever driven a pin owns it.
+  * Pin ownership (docs/isa.md section 9.4): an engine owns a pin (value and OE separately)
+    once it drives it; restart keeps ownership, release (CTRL[10:8]) clears it. Effective
+    ownership = raw ownership AND the engine's ALLOW mask (cfg 11, pins 5..19); the highest
+    engine index that effectively owns a pin wins, value and OE resolved independently.
+    PIN_CONFLICT latches pins with 2+ effective owners; a drive outside ALLOW sets PIN_DENIED.
   * Pin-write counts (OUT_COUNT, SET_COUNT, SIDE_COUNT) and CRC_WIDTH clamp to 16.
   * CRC is pipelined: bits fed by an instruction are absorbed on the NEXT clock;
     an instruction reading CRC sees the value before that clock's update.
@@ -25,7 +29,8 @@ Timing rules modelled here (RTL must follow):
       - host flag writes (FLAGS W1S / W1C) apply BEFORE the engines' flag writes of the
         same cycle, so an engine write to the same flag wins;
       - ERR is sticky, write-one-to-clear; an error event in the same cycle as the clear wins;
-      - a noblock PUSH drop is not reported when the engine is restarted in that cycle.
+      - a noblock PUSH drop is not reported when the engine is restarted in that cycle;
+      - PIN_CONFLICT is sticky, W1C; a conflict present before the edge wins over the clear.
 """
 from collections import deque
 
@@ -62,8 +67,11 @@ CFG_FIELDS = {
     "crc_width":   (9, 0, 5),  "crc_reflect": (9, 5, 1),  "crc_snoop_in": (9, 6, 1),
     "linecode":    (10, 0, 2), "stuff_n":     (10, 2, 4),  "stuff_any":  (10, 6, 1),
     "lc_diff":     (10, 7, 1),
+    "allow":       (11, 0, 15),
 }
-N_CFG_REGS = 11
+N_CFG_REGS = 12
+ALLOW_RESET = 0x7FFF                  # cfg 11: bit k = engine may drive pin 5 + k
+PIN_LO = 5                            # pins 0..4 are inputs only: never owned effectively
 
 
 def bitrev16(v):
@@ -76,6 +84,7 @@ class Engine:
         self.imem = [0] * 32
         self.regs = [0] * N_CFG_REGS
         self.regs[0] = 1                      # CLKDIV_INT = 1 -> tick every clock
+        self.regs[11] = ALLOW_RESET           # ALLOW: every pin 5..19
         self.enabled = False
         self.pending = None                   # host EXEC/STEP, executed on next clock
         self.txf, self.rxf = deque(), deque()
@@ -498,7 +507,9 @@ class Chip:
         self.oe_own = [[False] * NPINS for _ in range(n_engines)]
         self.ncycle = 0
         self.last_read = 0
-        self.err = 0                 # ERR register (sticky, W1C)
+        self.err = 0                 # ERR register (sticky, W1C); bit 11 is not stored
+        self.pin_conflict = 0        # PIN_CONFLICT (sticky, W1C), bit k = pin 5 + k
+        self.conf_pending = 0        # conflicts present before this cycle's edge
         self.err_pending = 0         # error events of the current cycle, applied at the edge
         self.host_flag_op = None     # (addr, data) of a host FLAGS write in the current cycle
         self.in_cycle = False
@@ -507,26 +518,57 @@ class Chip:
     def pin_in(self, i):
         return self.sync2[i % NPINS]
 
+    def allowed(self, e, p):
+        """Effective-ownership mask bit: pins 5..19 per the engine's ALLOW register."""
+        return p >= PIN_LO and bool((self.eng[e].regs[11] >> (p - PIN_LO)) & 1)
+
     def drive(self, e, base, count, value, dirs=False):
         for k in range(min(count, 16)):
             p = (base + k) % NPINS
+            if p >= PIN_LO and not self.allowed(e, p):
+                self.err_event(ERR_PIN_DENIED, e)       # raw state is still updated
             if dirs:
                 self.oe_val[e][p], self.oe_own[e][p] = (value >> k) & 1, True
             else:
                 self.out_val[e][p], self.out_own[e][p] = (value >> k) & 1, True
 
+    def eff_own(self, e, p, oe=False):
+        return (self.oe_own if oe else self.out_own)[e][p] and self.allowed(e, p)
+
     def resolved(self):
         val, oe = [0] * NPINS, [0] * NPINS
         for p in range(NPINS):
             for e in reversed(range(self.n)):
-                if self.out_own[e][p]:
+                if self.eff_own(e, p):
                     val[p] = self.out_val[e][p]
                     break
             for e in reversed(range(self.n)):
-                if self.oe_own[e][p]:
+                if self.eff_own(e, p, oe=True):
                     oe[p] = self.oe_val[e][p]
                     break
         return val, oe
+
+    def conflicts(self):
+        """Pins (bit k = pin 5 + k) with 2+ effective value owners (pins 5..19) or 2+
+        effective OE owners (pins 12..19; OE has no effect on the output-only pins 5..11)."""
+        c = 0
+        for p in range(PIN_LO, NPINS):
+            nv = sum(self.eff_own(e, p) for e in range(self.n))
+            no = sum(self.eff_own(e, p, oe=True) for e in range(self.n)) if p >= 12 else 0
+            if nv >= 2 or no >= 2:
+                c |= 1 << (p - PIN_LO)
+        return c
+
+    def raw_own(self, e, oe=False):
+        """RD_DBG 7 (value, pins 5..19 in bits 14:0) / 8 (OE, pins 12..19 in bits 7:0)."""
+        if oe:
+            return sum(int(self.oe_own[e][12 + k]) << k for k in range(8))
+        return sum(int(self.out_own[e][PIN_LO + k]) << k for k in range(15))
+
+    def release(self, e):
+        for p in range(NPINS):
+            self.out_val[e][p] = self.oe_val[e][p] = 0
+            self.out_own[e][p] = self.oe_own[e][p] = False
 
     def outputs(self):
         """Returns (uo_out, uio_out, uio_oe) as seen on the chip pins."""
@@ -546,9 +588,15 @@ class Chip:
     def err_commit(self):
         self.err |= self.err_pending
         self.err_pending = 0
+        self.pin_conflict |= self.conf_pending
+        self.conf_pending = 0
+
+    def err_value(self):
+        """ERR as read by the host: bit 11 CONFLICT_ANY mirrors |PIN_CONFLICT."""
+        return self.err | (int(bool(self.pin_conflict)) << ERR_CONFLICT_ANY)
 
     def err_any(self):
-        return int(bool(self.err & 0x7FFF))
+        return int(bool(self.err_value() & 0x7FFF))
 
     def levels(self, which):
         v = 0
@@ -565,6 +613,7 @@ class Chip:
     # ---------- clock ----------
     def step(self, ui_in=0, uio_in=0, commit=True):
         val, _ = self.resolved()
+        self.conf_pending = self.conflicts()          # pre-edge ownership and ALLOW
         raw = [0] * NPINS
         for k in range(5):
             raw[k] = (ui_in >> (3 + k)) & 1
@@ -632,9 +681,9 @@ class Chip:
         elif cmd == WR_CFG:
             a = addr & 15
             if a < N_CFG_REGS:
-                e.regs[a] = data & MASK16
-            elif a >= 12:
-                bad()                                  # 11 (pin ALLOW) is not implemented yet
+                e.regs[a] = data & (0x7FFF if a == 11 else MASK16)
+            else:
+                bad()                                  # 12..15
         elif cmd == WR_TXF:
             if len(e.txf) < FIFO_DEPTH:
                 e.txf.append(data & MASK16)
@@ -660,6 +709,8 @@ class Chip:
                     en.restart()
                     if i < ERR_ENGINES:                # restart overrides the engine's drop
                         self.err_pending &= ~(1 << (ERR_PUSH_DROP + i))
+                if i < ERR_ENGINES and (data >> (8 + i)) & 1:
+                    self.release(i)                    # after the engines' drives: release wins
                 en.enabled = bool((data >> i) & 1)
         elif cmd == EXEC:
             if e.enabled:
@@ -674,14 +725,16 @@ class Chip:
             if a >= 9:
                 bad()
                 return 0
-            # 7, 8: raw pin ownership (not implemented yet, read 0)
-            return [e.pc, e.x, e.y, e.osr, e.isr, e.crc_value(), self.flags_q, 0, 0][a]
+            if a in (7, 8):                            # raw ownership (not ALLOW-masked)
+                return self.raw_own(eng, oe=(a == 8))
+            return [e.pc, e.x, e.y, e.osr, e.isr, e.crc_value(), self.flags_q][a]
         elif cmd == RD_GLB:
             a = addr & 15
             if a >= 10:
                 bad()
                 return 0
-            return {G_FLAGS_SET: self.flags_q, G_FLAGS_CLR: self.flags_q, G_ERR: self.err,
+            return {G_FLAGS_SET: self.flags_q, G_FLAGS_CLR: self.flags_q, G_ERR: self.err_value(),
+                    G_PIN_CONFLICT: self.pin_conflict,
                     G_TX_LEVEL: self.levels("tx"), G_RX_LEVEL: self.levels("rx")}.get(a, 0)
         elif cmd == WR_GLB:
             a = addr & 15
@@ -693,7 +746,9 @@ class Chip:
                     self.flags_q = (self.flags_q | v) if a == G_FLAGS_SET else (self.flags_q & ~v)
             elif a == G_ERR:
                 self.err &= ~(data & ERR_W1C_MASK)     # events of this cycle are added after
-            # TS_DIV, PIN_CONFLICT, IRQ, IRQ_CFG: not implemented yet, writes ignored
+            elif a == G_PIN_CONFLICT:
+                self.pin_conflict &= ~(data & 0x7FFF)  # pre-edge conflicts are added after
+            # TS_DIV, IRQ, IRQ_CFG: not implemented yet, writes ignored
         return 0
 
     # ---------- convenience (built on host commands only) ----------

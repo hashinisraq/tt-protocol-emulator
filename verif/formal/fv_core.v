@@ -9,9 +9,11 @@ module fv_core (
     input wire [15:0] h_data, input wire h_abort
 );
   wire [6:0] uo_pins; wire [7:0] uio_out, uio_oe, flags; wire [15:0] h_rdata, h_status, err;
+  wire [14:0] pin_conflict;
   wire [128*3-1:0] dbg_flat;
   pe_core #(.N(3)) dut (.clk(clk), .rst_n(rst_n), .pin_in_lo(pin_in_lo), .uio_in(uio_in),
     .uo_pins(uo_pins), .uio_out(uio_out), .uio_oe(uio_oe), .h_valid(h_valid), .h_cmd(h_cmd),
     .h_eng(h_eng), .h_addr(h_addr), .h_data(h_data), .h_abort(h_abort), .h_rdata(h_rdata),
-    .h_status(h_status), .dbg_flat(dbg_flat), .flags(flags), .err(err));
+    .h_status(h_status), .dbg_flat(dbg_flat), .flags(flags), .err(err),
+    .pin_conflict(pin_conflict));
 endmodule

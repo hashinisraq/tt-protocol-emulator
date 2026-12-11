@@ -132,6 +132,18 @@ class Lockstep:
             errs.append(f"flags rtl={int(d.flags.value):#04x} model={self.model.flags_q:#04x}")
         if int(d.err.value) != self.model.err:
             errs.append(f"ERR rtl={int(d.err.value):#06x} model={self.model.err:#06x}")
+        if int(d.pin_conflict.value) != self.model.pin_conflict:
+            errs.append(f"PIN_CONFLICT rtl={int(d.pin_conflict.value):#06x} "
+                        f"model={self.model.pin_conflict:#06x}")
+        for i in range(N):                       # raw pin state of every engine (not masked)
+            u = d.g_eng[i].u_eng
+            m = self.model
+            for name, arr in (("out_val", m.out_val), ("out_own", m.out_own),
+                              ("oe_val", m.oe_val), ("oe_own", m.oe_own)):
+                mv = sum(int(b) << p for p, b in enumerate(arr[i]))
+                rv = int(getattr(u, name).value)
+                if rv != mv:
+                    errs.append(f"eng{i}.{name}: rtl={rv:#07x} model={mv:#07x}")
         dbg = int(d.dbg_flat.value)
         for i, e in enumerate(self.model.eng):
             word = (dbg >> (128 * i)) & ((1 << 128) - 1)
@@ -1094,7 +1106,7 @@ async def test_random_lockstep(dut):
             words = [rand_word(rng, lc_heavy) for _ in range(32)]
             for i, w in enumerate(words):
                 await ls.cycle((WR_IMEM, e, i, w))
-            for r in range(N_CFG_REGS):
+            for r in range(N_CFG_REGS - 1):     # cfg 0..10; ALLOW (11) stays at reset
                 v = rng.getrandbits(16)
                 if r == 0:
                     v = rng.choice([1, 1, 2, 3])               # keep engines busy
@@ -1118,7 +1130,7 @@ async def test_random_lockstep(dut):
             elif r < 0.42:
                 op = (RD_STATUS, 0, 0, 0)
             elif r < 0.43:
-                reg = rng.randrange(N_CFG_REGS)
+                reg = rng.randrange(N_CFG_REGS - 1)    # ALLOW: test_random_pins
                 op = (WR_CFG, e, reg, rng.choice([1, 2]) if reg == 0 else rng.getrandbits(16))
             elif r < 0.44:
                 op = (WR_IMEM, e, rng.randrange(32), rng.getrandbits(16))
@@ -1285,7 +1297,7 @@ async def test_random_global(dut):
         for e in range(N):
             for i in range(32):
                 await ls.cycle((WR_IMEM, e, i, rand_word(rng, seed % 2 == 1)))
-            for r in range(N_CFG_REGS):
+            for r in range(N_CFG_REGS - 1):     # cfg 0..10; ALLOW (11) stays at reset
                 v = rng.getrandbits(16) if r else rng.choice([1, 1, 2, 3])
                 await ls.cycle((WR_CFG, e, r, v))
         await ls.ctrl((1 << N) - 1, rng.getrandbits(N))
@@ -1319,3 +1331,95 @@ async def test_random_global(dut):
             await ls.cycle(op, pins_lo, uio, abort=rng.random() < 0.01)
         dut._log.info(f"global seed {seed}: {cycles} cycles ok, ERR={ls.model.err:#06x}")
     dut._log.info(f"random global: {seeds} seeds, {ls.ncycles} cycles total, 0 mismatches")
+
+
+# ============================== Step 3a: pin ownership ==============================
+@cocotb.test()
+async def test_pin_scenarios(dut):
+    """Replays every scenario of model/test_pin_ownership.py op for op against the RTL. The
+    model test asserts the spec (docs/isa.md 9.4); the replay checks the RTL equals the model
+    every clock: pins, PIN_CONFLICT, ERR, raw value / OE ownership and stored values of every
+    engine, and every host read (RD_DBG 7 / 8, RD_GLB PIN_CONFLICT / ERR)."""
+    import test_pin_ownership as T
+
+    class Rec(Chip):
+        def __init__(self, n):
+            super().__init__(n)
+            self.ops = []
+
+        def cycle(self, ui_in=0, uio_in=0, op=None, spi_abort=False):
+            self.ops.append(op)
+            return super().cycle(ui_in, uio_in, op, spi_abort)
+
+    ls = Lockstep(dut)
+    names = [n for n in dir(T) if n.startswith("test_")]
+    for name in names:
+        rec = []
+        orig = T.Chip
+        T.Chip = lambda n, rec=rec: rec.append(Rec(n)) or rec[-1]       # noqa: E731
+        try:
+            getattr(T, name)()                     # asserts the spec on the model
+        finally:
+            T.Chip = orig
+        await ls.reset()
+        for op in rec[0].ops:
+            await ls.cycle(op)
+        dut._log.info(f"{name}: {len(rec[0].ops)} cycles, RTL == model")
+    dut._log.info(f"pin scenarios: {len(names)} replayed, 0 mismatches")
+
+
+@cocotb.test()
+async def test_random_pins(dut):
+    """Constrained random aimed at pin ownership: random programs on all engines with random
+    pin bases, random ALLOW writes, releases (alone and with restart / enable changes),
+    PIN_CONFLICT / ERR W1C, raw ownership reads, EXEC drives on disabled engines."""
+    seeds = int(os.environ.get("PSEEDS", "8"))
+    cycles = int(os.environ.get("CYCLES", "3000"))
+    ls = Lockstep(dut)
+    for seed in range(seeds):
+        rng = random.Random(3000 + seed)
+        await ls.reset()
+        for e in range(N):
+            for i in range(32):
+                await ls.cycle((WR_IMEM, e, i, rand_word(rng, seed % 2 == 1)))
+            for r in range(N_CFG_REGS - 1):
+                v = rng.getrandbits(16) if r else rng.choice([1, 1, 2, 3])
+                await ls.cycle((WR_CFG, e, r, v))
+        await ls.ctrl((1 << N) - 1, rng.getrandbits(N))
+        pins_lo = uio = 0
+        for _ in range(cycles):
+            if rng.random() < 0.3:
+                pins_lo = rng.getrandbits(5)
+            if rng.random() < 0.3:
+                uio = rng.getrandbits(8)
+            e = rng.randrange(N)
+            r = rng.random()
+            op = None
+            if r < 0.06:
+                mask = rng.choice([0x7FFF, 0, rng.getrandbits(15), 0x7FFF ^ (1 << rng.randrange(15))])
+                op = (WR_CFG, e, 11, mask | (rng.getrandbits(1) << 15))
+            elif r < 0.09:
+                op = (CTRL, 0, 0, (rng.getrandbits(3) << 8) | (rng.getrandbits(N) << 4)
+                      | rng.getrandbits(N))
+            elif r < 0.11:
+                en = sum(int(x.enabled) << i for i, x in enumerate(ls.model.eng))
+                op = (CTRL, 0, 0, (rng.getrandbits(3) << 8) | en)              # release only
+            elif r < 0.16:
+                op = (WR_GLB, 0, rng.choice([5, 5, 4]), rng.getrandbits(16))
+            elif r < 0.22:
+                op = (RD_DBG, e, rng.choice([7, 8]), 0)
+            elif r < 0.26:
+                op = (RD_GLB, 0, rng.choice([4, 5]), 0)
+            elif r < 0.32:
+                op = (WR_TXF, e, 0, rng.getrandbits(16))
+            elif r < 0.36:
+                op = (RD_RXF, e, 0, 0)
+            elif r < 0.40 and not ls.model.eng[e].enabled:
+                op = (EXEC, e, 0, rand_word(rng, False))
+            elif r < 0.42:
+                op = (WR_CFG, e, rng.choice([2, 3, 4]), rng.getrandbits(16))   # pin bases
+            await ls.cycle(op, pins_lo, uio)
+        m = ls.model
+        dut._log.info(f"pin seed {seed}: {cycles} cycles ok, PIN_CONFLICT={m.pin_conflict:#06x} "
+                      f"ERR={m.err_value():#06x}")
+    dut._log.info(f"random pins: {seeds} seeds, {ls.ncycles} cycles total, 0 mismatches")

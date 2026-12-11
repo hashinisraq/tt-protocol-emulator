@@ -37,6 +37,13 @@ and each engine's PC, X, Y, OSR, ISR, shift counters, delay, FIFO levels and CRC
 
 - 26 directed tests: every protocol program, multi-engine concurrency, the line coder,
   FIFO edge cases (blocking and non-blocking PUSH / PULL at full and empty FIFOs).
+- Every clock the lockstep also compares PIN_CONFLICT and each engine's raw pin state (value
+  and OE ownership, stored values), so raw ownership is checked independently of what the
+  ALLOW mask lets through to the pins.
+- Pin ownership (Step 3a): `test_pin_scenarios` replays every scenario of
+  `model/test_pin_ownership.py` (where the spec is asserted on the model) op for op against
+  the RTL; `test_random_pins` adds random ALLOW writes, releases, PIN_CONFLICT / ERR W1C and
+  raw ownership reads on top of random programs.
 - `test_random_lockstep`: random 16-bit instruction words, random config registers, random
   pin levels and random host traffic (including commands to engines that do not exist).
   Odd seeds generate mostly line-coder instructions. 100 seeds x 4,000 cycles: 0 mismatches.
@@ -62,15 +69,17 @@ synthesis and simulation never see them.
 | Block | Properties | Result |
 |---|---|---|
 | `pe_host_spi` | A shadow decoder written from the frame spec runs on the same samples: a command is issued exactly when the 32nd bit of a frame arrives, carries exactly the 32 bits shifted in, once per frame; an aborted frame issues nothing; MISO bit k of a frame is bit 31-k of {previous read data, status}. Any SPI waveform, any timing. | proved |
-| `pe_engine` | FIFO counts never exceed 4; full / not-empty flags match the counts; the engine never pops an empty TX FIFO or overflows the RX FIFO; one arbitrary word tracked through each FIFO comes out in order and unchanged; shift counters stay within 0..16; line coder: with stuffing on and the config unchanged, at most STUFF_N data bits of a run pass before a stuff bit, and a stuff bit is pending exactly at STUFF_N. Any program, any config, any pins. | proved |
-| `pe_core` (3 engines) | A pin shows the value of the highest-numbered engine that owns it, and is low / undriven when nobody owns it (values and output enables); a shared flag takes the value of the highest engine writing it and is otherwise unchanged; the input synchronizer delays exactly two clocks; engine enables change only on CTRL frames. | proved |
+| `pe_engine` | FIFO counts never exceed 4; full / not-empty flags match the counts; the engine never pops an empty TX FIFO or overflows the RX FIFO; one arbitrary word tracked through each FIFO comes out in order and unchanged; shift counters stay within 0..16; line coder: with stuffing on and the config unchanged, at most STUFF_N data bits of a run pass before a stuff bit, and a stuff bit is pending exactly at STUFF_N. Pin ownership (Step 3a): ALLOW changes only on a WR_CFG to 11; release clears raw ownership and stored values on every pin and wins over a same-cycle drive; without release, raw ownership never shrinks and does not change when no instruction issues (so restart and ALLOW writes leave it alone); PIN_DENIED needs an issue cycle (an instruction presented on a tick, completing or stalling; an ALLOW change alone never sets it); every side-set outside ALLOW sets it, also when the instruction stalls, and every completed pin write outside ALLOW sets it, with restart and release left free (so neither suppresses it), and nothing else sets it; a denied drive leaves a disallowed pin raw-owned, and a pin 5..19 that becomes owned outside ALLOW was reported as denied. Any program, any config, any pins. | proved |
+| `pe_core` (3 engines) | A pin shows the value of the highest-numbered engine that effectively owns it (raw ownership AND ALLOW, re-derived from the spec), and is low / undriven when nobody does, values and output enables independently; PIN_CONFLICT next state (so a conflict created by a drive or by an ALLOW grant over existing raw ownership is latched exactly one clock later) (2+ effective value owners on pins 5..19 or 2+ effective OE owners on pins 12..19, a present conflict wins over W1C); release decode (CTRL[10:8], engines 0..2); ERR next state including PIN_DENIED, and a denied drive always reaches ERR also in a restart, release or ERR-clear cycle; ERR bit 11 not stored, read as OR of PIN_CONFLICT, and part of ERR_ANY; RD_DBG 7 / 8 return the raw (unmasked) ownership of the addressed engine; a shared flag takes the value of the highest engine writing it and is otherwise unchanged; the input synchronizer delays exactly two clocks; engine enables change only on CTRL frames. | proved |
 
 Assumptions: reset at the start; EXEC / STEP only while the engine is disabled (host rule,
 isa.md §9). For the stuffing property, STUFF_ANY with STUFF_N = 1 is excluded (the stuff bit
 starts the next run).
 
 Sensitivity check: with one injected bug in each block (`txf_full` at 3 words, the command
-issued after 31 bits) the proofs fail, so they are not vacuous.
+issued after 31 bits) the proofs fail, so they are not vacuous. Step 3a: release ignored,
+pin 5 never denied, conflict detection ignoring OE, stalled side-set not counted as a drive,
+and PIN_DENIED suppressed by restart / release each make a proof fail.
 
 ## 6. Code coverage
 

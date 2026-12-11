@@ -89,6 +89,9 @@ programs again after switching projects.
 | `read(eng)`, `read_all(eng)`, `read_n(eng, n)` | pop RX words |
 | `status()`, `rx_ready(eng)`, `irq(eng)` | FIFO and IRQ status |
 | `debug(eng, "pc" / "x" / "y" / "osr" / "isr" / "crc" / "flags")` | read engine state |
+| `debug(eng, "own" / "own_oe")` | raw pin ownership: value of pins 5..19 / OE of pins 12..19 (isa.md §9.4) |
+| `configure(eng, allow=mask)` | pins 5..19 the engine may own (bit k = pin 5+k, default all) |
+| `release(eng)` | the engine gives up all its pins (they fall back to lower engines, 0 or high-Z) |
 | `exec_instr(eng, instr)`, `step(eng)` | run one instruction / single-step (bring-up) |
 | `wait(clocks)` | let the chip run (sleeps on hardware) |
 | `PIN["uo0"]`, `pin("uio3")` | engine pin number of a chip pin |

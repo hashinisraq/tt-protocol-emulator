@@ -181,6 +181,7 @@ Assembler syntax: `OUT pins, 1  side 0 [3]`
 | 0x8 | CRC_INIT | [15:0] initial value |
 | 0x9 | CRC_CFG | WIDTH[4:0] (1–16) REFLECT[5] SNOOP_SRC[6] (0=OUT, 1=IN) |
 | 0xA | LINECODE | MODE[1:0] (0 off, 1 NRZ, 2 NRZI, 3 Manchester) STUFF_N[5:2] (0 = no stuffing) STUFF_ANY[6] LC_DIFF[7] (§8.1) |
+| 0xB | ALLOW | [14:0] bit k = the engine may own pin 5+k effectively (§9.4); reset 0x7FFF; [15] not stored |
 
 OUT_SHR / IN_SHR: 1 = shift right (LSB first), 0 = shift left (MSB first).
 
@@ -239,14 +240,14 @@ original behaviour.
 |---|---|---|
 | 0x0 | NOP | no operation (use it to collect read data) |
 | 0x1 | WR_IMEM | IMEM[ENG][ADDR] = DATA |
-| 0x2 | WR_CFG | CFG[ENG][ADDR[3:0]] = DATA (0..10; 11 reserved for pin ALLOW; 12..15 BAD_CMD) |
+| 0x2 | WR_CFG | CFG[ENG][ADDR[3:0]] = DATA (0..11, 11 = ALLOW; 12..15 BAD_CMD) |
 | 0x3 | WR_TXF | push DATA into TX FIFO of ENG (refused when full: ERR.TXF_OVF) |
 | 0x4 | RD_RXF | pop RX FIFO of ENG (returned on next frame; empty: 0 and ERR.RXF_UDF) |
 | 0x5 | RD_STATUS | [3:0] TX FIFO full, [7:4] RX FIFO not empty, [11:8] IRQ (per engine), [12] ERR_ANY |
-| 0x6 | CTRL | DATA[3:0] enable mask, [7:4] restart (PC←0, clear state) |
+| 0x6 | CTRL | DATA[3:0] enable mask, [7:4] restart (PC←0, clear state; pins kept), [10:8] release pins of engines 0..2 (§9.4) |
 | 0x7 | EXEC | force-execute DATA as one instruction on ENG (debug; only while disabled, else BAD_CMD) |
 | 0x8 | STEP | advance ENG by one instruction while disabled (debug; while enabled: BAD_CMD) |
-| 0x9 | RD_DBG | ADDR[3:0] 0=PC, 1=X, 2=Y, 3=OSR, 4=ISR, 5=CRC, 6=FLAGS; 7, 8 read 0 (pin ownership, later); 9..15 BAD_CMD |
+| 0x9 | RD_DBG | ADDR[3:0] 0=PC, 1=X, 2=Y, 3=OSR, 4=ISR, 5=CRC, 6=FLAGS, 7=raw value ownership (pins 5..19 in [14:0]), 8=raw OE ownership (pins 12..19 in [7:0]); 9..15 BAD_CMD |
 | 0xA | WR_GLB | write global register ADDR[3:0] (table below) |
 | 0xB | RD_GLB | read global register ADDR[3:0] (returned on next frame) |
 | 0xC..0xF | - | invalid: BAD_CMD |
@@ -264,7 +265,7 @@ Global registers (WR_GLB / RD_GLB):
 | 2 | FLAGS | R, W1S | read FLAGS; write 1 to set flags |
 | 3 | FLAGS | R, W1C | read FLAGS; write 1 to clear flags |
 | 4 | ERR | R, W1C | sticky error bits, below |
-| 5 | PIN_CONFLICT | R/W1C | not implemented yet: reads 0, writes ignored |
+| 5 | PIN_CONFLICT | R, W1C | bit k = pin 5+k had 2+ effective owners (§9.4); sticky |
 | 6 | IRQ | R/W1C | not implemented yet: reads 0, writes ignored |
 | 7 | IRQ_CFG | R/W | not implemented yet: reads 0, writes ignored |
 | 8 | TX_LEVEL | R | TX FIFO levels: engine e in bits [4e+2:4e]; a write is BAD_CMD |
@@ -278,9 +279,10 @@ over the host's.
 ERR bits (engines 0..2): [2:0] TXF_OVF (host TX push refused, FIFO full), [3] SPI_ABORT
 (CS_N rose after 1..31 bits), [6:4] RXF_UDF (host RX pop of an empty FIFO), [7] BAD_CMD,
 [10:8] PUSH_DROP (noblock PUSH dropped a word; not reported if the engine is restarted in
-that cycle), [11] CONFLICT_ANY (read-only, 0 for now), [14:12] PIN_DENIED (0 for now),
-[15] reserved. Bits are sticky and write-one-to-clear; an error event in the same cycle as
-the clear wins. ERR_ANY (status bit 12) is the OR of bits [14:0].
+that cycle), [11] CONFLICT_ANY (read-only: OR of PIN_CONFLICT; cleared by clearing
+PIN_CONFLICT), [14:12] PIN_DENIED (engine drove a pin outside its ALLOW, §9.4), [15] reserved.
+Bits are sticky and write-one-to-clear; an error event in the same cycle as the clear wins.
+ERR_ANY (status bit 12) is the OR of bits [14:0].
 
 MISO during each frame: `[31:16]` read data of the **previous** frame's transaction,
 `[15:0]` status snapshot taken when CS_N falls (same layout as RD_STATUS).
@@ -305,6 +307,47 @@ delay mismatch of the SCK input path (budget 5 ns); t_ap = synchronizer aperture
 < T). Recommended SCK: **2.5 MHz at 50 % duty** (H = L = 200 ns, valid for T_IO up to
 61.7 ns). 3 MHz is only allowed when the SCK low time still meets 4T + T_IO + t_su with the
 measured T_IO, which a 50 % duty cycle does not (166.7 ns < 168.3 ns).
+
+### 9.4 Pin ownership
+
+Each engine has raw ownership bits for the value and for the output enable (OE) of every
+pin, and the values it last drove. A **drive event** is one of: a side-set (applied whenever
+an instruction is presented on a tick, also when that instruction then stalls; a stalled
+instruction is presented again, and side-sets again, on every tick until it completes), or
+the instruction's own pin write when it completes (SET, OUT, MOV to pins / pindirs, the line
+coder). A drive event sets the raw ownership of the driven pins and stores the values.
+
+| Event | Effect |
+|---|---|
+| Reset | Clears every ownership bit and stored value, PIN_CONFLICT and ERR; ALLOW = 0x7FFF |
+| Restart (CTRL[7:4]) | No change to ownership or stored values: pins hold their level |
+| Release (CTRL[10:8], engines 0..2) | Clears that engine's raw value and OE ownership and stored values on all 20 pins. Wins over a drive by the same engine in the same cycle. Can be combined with restart and enable changes in one CTRL write |
+| ALLOW write (cfg 11) | Takes effect the next cycle. Changes no raw state and never sets PIN_DENIED. A revoked pin falls back to the next lower engine that effectively owns it, else 0 (uo) / high-Z (uio); granting it again shows the stored value without a new drive |
+
+- **Effective ownership** = raw ownership AND ALLOW bit (pin 5+k = ALLOW[k]). Pins 0..4 are
+  inputs only: never effectively owned, never denied.
+- **Resolution**: the pin value comes from the highest engine that effectively owns the
+  value, the OE from the highest engine that effectively owns the OE, independently. One
+  engine owning the value and another the OE is legal and not a conflict.
+- **PIN_CONFLICT[k]** (pin 5+k) is set when 2+ engines effectively own the value of pin 5+k
+  (pins 5..19), or 2+ engines effectively own the OE of a pin 12..19 (OE has no effect on the
+  output-only pins 5..11 and is ignored there). The condition is computed from registered
+  ownership and ALLOW, so a conflict caused at clock edge t is latched at edge t+1. Sticky,
+  W1C; a conflict still present wins over the clear (the bit sets again at the next edge).
+  An ALLOW write that grants a pin to a second raw owner creates a conflict without any
+  drive: ALLOW changes at edge t, PIN_CONFLICT is set at edge t+1.
+- **PIN_DENIED[e]** (ERR[12+e]) is set on every drive event of engine e that includes a pin
+  5..19 outside its ALLOW (value or OE drive), including the side-set of a stalled
+  instruction (set again on each retry). Raw ownership and the stored value are still
+  updated. A stale ownership bit or an ALLOW write never sets it. Restart and release of the
+  same engine in the same cycle do not suppress it; release still wins for the raw state
+  (ownership and stored values end up cleared).
+- **RD_DBG 7 / 8** return raw ownership, not masked by ALLOW: 7 = value ownership of pins
+  5..19 in [14:0], 8 = OE ownership of pins 12..19 in [7:0]. Effective ownership = this AND
+  the ALLOW value the host wrote.
+- Pin outputs are combinational from registered state and are not guaranteed glitch-free;
+  reassign pins (ALLOW, release) only while the bus is idle or the device ignores the line.
+  Handover: grant the new engine, revoke the old one, then clear PIN_CONFLICT.
 
 ---
 

@@ -26,8 +26,10 @@ CFG_FIELDS = {
     "crc_poly": (7, 0, 16), "crc_init": (8, 0, 16),
     "crc_width": (9, 0, 5), "crc_reflect": (9, 5, 1), "crc_snoop_in": (9, 6, 1),
     "linecode": (10, 0, 2), "stuff_n": (10, 2, 4), "stuff_any": (10, 6, 1), "lc_diff": (10, 7, 1),
+    "allow": (11, 0, 15),
 }
-N_CFG_REGS = 11
+N_CFG_REGS = 12
+ALLOW_ALL = 0x7FFF                         # cfg 11 reset value: may drive every pin 5..19
 IMEM_WORDS = 32
 FIFO_DEPTH = 4
 
@@ -40,7 +42,14 @@ for _i in range(7):
 for _i in range(8):
     PIN["uio%d" % _i] = _i + 12            # uio[0..7]  -> engine pins 12..19 (bidirectional)
 
-DBG = {"pc": 0, "x": 1, "y": 2, "osr": 3, "isr": 4, "crc": 5, "flags": 6}
+DBG = {"pc": 0, "x": 1, "y": 2, "osr": 3, "isr": 4, "crc": 5, "flags": 6,
+       "own": 7, "own_oe": 8}               # raw pin ownership (pins 5..19 / OE of 12..19)
+
+
+def default_regs():
+    r = [0] * N_CFG_REGS
+    r[11] = ALLOW_ALL
+    return r
 
 
 def pin(p):
@@ -73,7 +82,7 @@ class ProtoEmu:
         self.t = transport
         self.n = n_engines
         self.status_word = 0
-        self.regs = [[0] * N_CFG_REGS for _ in range(n_engines)]
+        self.regs = [default_regs() for _ in range(n_engines)]
         self.enabled = 0
 
     # ---------------- raw frames ----------------
@@ -123,7 +132,7 @@ class ProtoEmu:
         """Load an assembled program and its config into an engine (engine stopped first).
         program: object or dict with words, wrap_bottom, wrap_top, side_count, side_opt,
         side_pindir (what model/asm.py assemble() returns). Unset fields reset to 0,
-        clkdiv_int defaults to 1."""
+        clkdiv_int defaults to 1, allow to every pin (0x7FFF)."""
         g = program.get if isinstance(program, dict) else (lambda k, d=0: getattr(program, k, d))
         words = list(g("words"))
         if len(words) > IMEM_WORDS:
@@ -131,16 +140,22 @@ class ProtoEmu:
         self.stop(eng)
         for i, w in enumerate(words):
             self.xfer(WR_IMEM, eng, i, w)
-        self.regs[eng] = [0] * N_CFG_REGS
+        self.regs[eng] = default_regs()
         cfg = {"clkdiv_int": 1, "wrap_bottom": g("wrap_bottom", 0),
                "wrap_top": g("wrap_top", len(words) - 1), "side_count": g("side_count", 0),
                "side_opt": int(g("side_opt", 0)), "side_pindir": int(g("side_pindir", 0))}
         cfg.update(fields)
         self.configure(eng, **cfg)
 
-    def set_enabled(self, mask, restart=0):
+    def set_enabled(self, mask, restart=0, release=0):
+        """One CTRL write: enable mask, restart mask, release mask (engines 0..2: clears the
+        engine's pin ownership and stored pin values; wins over its drives that cycle)."""
         self.enabled = mask & ((1 << self.n) - 1)
-        self.xfer(CTRL, 0, 0, ((restart & 0xF) << 4) | self.enabled)
+        self.xfer(CTRL, 0, 0, ((release & 0x7) << 8) | ((restart & 0xF) << 4) | self.enabled)
+
+    def release(self, eng):
+        """Give up every pin engine eng owns (its pins fall back to lower engines / 0 / high-Z)."""
+        self.set_enabled(self.enabled, release=1 << eng)
 
     def start(self, eng, restart=True):
         """Enable an engine (restart: PC to wrap_bottom, FIFOs and registers cleared)."""
@@ -203,7 +218,7 @@ class ProtoEmu:
         self.xfer(STEP, eng)
 
     def debug(self, eng, what):
-        """Read pc, x, y, osr, isr, crc (CRC value) or flags."""
+        """Read pc, x, y, osr, isr, crc (CRC value), flags, own or own_oe."""
         return self._read(RD_DBG, eng, DBG[what])
 
     def crc(self, eng):

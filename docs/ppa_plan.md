@@ -177,6 +177,46 @@ run; worst hold slack +0.096 ns (fast corner, Step 1) vs +0.110 ns (baseline). D
 violations (max slew/cap/fanout) exist in every run and are dominated by the host-bus and
 reset trees; they are LibreLane warnings, not timing failures, and precheck passes.
 
+### Step 3a: pin ownership (pre-layout)
+
+Step 3a commit (RTL of `fb590ad`) vs tag `step1-approved` (`d176db7`), same flow and liberty as above; the
+Step 1 side was re-run and reproduces the Step 1 numbers exactly.
+
+| Item (typ map) | Step 1 | Step 3a | Delta |
+|---|---|---|---|
+| Cells | 25,340 | 25,721 | +381 (+1.5 %) |
+| Area | 372,547.24 µm² | 377,957.93 µm² | +5,410.69 µm² (+1.45 %) |
+| Flip-flops | 3,168 | 3,231 | +63 (ALLOW 3 x 15, PIN_CONFLICT 15, ERR PIN_DENIED 3) |
+| Sequential area | 155,196.52 µm² | 158,282.81 µm² | +3,086.29 µm² |
+
+The spec estimated ~60 flip-flops and 450-650 cells; measured +63 flip-flops and +381 cells.
+Projected post-route utilisation (projection, not measured): 48.43 % (Step 1 routed) +
+5,411 / 1,208,173 ≈ **48.9 %**.
+
+Gate-level STA, worst slack over all endpoints (3,192 Step 1, 3,255 Step 3a), all positive:
+
+| Corner | Step 1 | Step 3a | Change |
+|---|---|---|---|
+| slow 1.08 V 125 °C | +11.033 ns | +11.532 ns | +0.499 ns |
+| typ 1.20 V 25 °C | +18.982 ns | +19.353 ns | +0.371 ns |
+| fast 1.32 V -40 °C | +23.872 ns | +24.137 ns | +0.265 ns |
+
+The worst path is still engine PC -> decode -> execute -> CRC register in both, with no Step 3a
+logic on it. Per engine (slow), the CRC endpoint slack moved by -5.674 / +7.598 / +0.103 ns
+(engines 0 / 1 / 2): ABC re-mapped the three identical engines differently, so the per-engine
+change is mapping variance, not Step 3a cost.
+
+Step 3a paths (slow corner):
+
+| Endpoint | Step 1 | Step 3a | Path |
+|---|---|---|---|
+| `ERR` | +21.390 ns | +20.738 ns | engine PC -> decode -> drive mask AND NOT ALLOW -> PIN_DENIED[1] (`err[13]`) |
+| `PIN_CONFLICT` (new) | - | +30.898 ns | host W1C decode -> `conf_q`; the ownership -> ALLOW -> duplicate-owner path is shorter |
+| `ALLOW` (new) | - | +31.043 ns | host WR_CFG decode -> `allow_q` |
+| engine `out_val` / `oe_val` | +18.110 ns | +17.368 ns | PC -> decode -> drive (release term added at the register) |
+| pins `uo_out` / `uio_out` / `uio_oe` | +32.579 / +32.611 / +32.596 ns | +32.425 / +32.418 / +32.379 ns | now start at `ALLOW` (AND gate before the priority mux) |
+| SPI `rd_latch` | +29.499 ns | +29.366 ns | RD_DBG 7 / 8 and RD_GLB PIN_CONFLICT legs on the read mux |
+
 ## Comparison reference and pinned toolchain
 
 Step 1 is approved. Reference for every later routed comparison: commit `d176db7`, tag

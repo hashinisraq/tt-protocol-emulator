@@ -92,3 +92,53 @@
     assert (rx_cnt == 3'd4 && !rxf_pop);
     assert (!rx_push && !stall);
   end
+
+  // ---------------- pin ownership (Step 3a, docs/isa.md 9.4) ----------------
+  wire [19:0] f_own_all = out_own | oe_own;
+  always @(posedge clk) if (f_ok && $past(f_ok)) begin
+    // ALLOW register: reset 0x7FFF, changes only through a WR_CFG to address 11
+    if ($past(cfg_we) && $past(cfg_addr) == 4'd11) assert (allow == $past(cfg_wdata[14:0]));
+    else                                            assert (allow == $past(allow));
+    // F_RELEASE: release clears raw ownership and stored values on every pin, and wins over
+    // any drive of the same cycle
+    if ($past(pin_release)) begin
+      assert (out_own == 20'h0 && oe_own == 20'h0 && out_val == 20'h0 && oe_val == 20'h0);
+    end else begin
+      // without release, raw ownership never shrinks (restart and ALLOW do not touch it)
+      assert ((out_own & $past(out_own)) == $past(out_own));
+      assert ((oe_own & $past(oe_own)) == $past(oe_own));
+      // F_ALLOW_KEEP / no drive, no change: with no instruction issued, raw state holds
+      if (!$past(issue)) begin
+        assert (out_own == $past(out_own) && out_val == $past(out_val));
+        assert (oe_own == $past(oe_own) && oe_val == $past(oe_val));
+      end
+      // a pin 5..19 that becomes owned while outside ALLOW was a denied drive
+      if (|((f_own_all & ~$past(f_own_all) & ~{$past(allow), 5'b0}) & 20'hFFFE0))
+        assert ($past(pin_denied));
+    end
+  end
+  // "issue" = an instruction is presented on a tick (or by EXEC / STEP), whether it then
+  // completes or stalls: a stalled instruction is presented again on every tick and applies
+  // its side-set each time. All drive events happen in issue cycles.
+  always @* if (f_ok) begin
+    // PIN_DENIED needs a drive event, so an issue cycle (ALLOW changes alone never set it)
+    if (pin_denied) assert (issue);
+  end
+  // Every drive event outside ALLOW sets PIN_DENIED, whatever else happens in that cycle:
+  // restart and pin_release are free inputs and not excluded here, so neither suppresses it.
+  reg [39:0] f_dr_side, f_dr_ed;
+  always @* begin
+    f_dr_side = drv(side_base, {2'b0, sc}, {13'b0, sv});
+    f_dr_ed   = drv(ed_base, ed_cnt, ed_val);
+  end
+  always @* if (f_ok && issue) begin
+    // side-set, also of an instruction that stalls in this cycle
+    if (side_en && |(f_dr_side[39:25] & ~allow)) assert (pin_denied);
+    // the instruction's own drive (OUT / SET / MOV pins or pindirs, line coder) when it completes
+    if (!stall && ed_valid && |(f_dr_ed[39:25] & ~allow)) assert (pin_denied);
+    // and nothing else sets it
+    if (pin_denied) assert ((side_en && |(f_dr_side[39:25] & ~allow)) ||
+                            (!stall && ed_valid && |(f_dr_ed[39:25] & ~allow)));
+  end
+  always @(posedge clk) if (f_ok && $past(f_ok) && $past(pin_denied) && !$past(pin_release))
+    assert (|(f_own_all[19:5] & ~$past(allow)));

@@ -9,7 +9,10 @@
  *   - read data (rxf_rdata, dbg) is the pre-edge state;
  *   - rxf_pop frees a slot for an engine PUSH in the same cycle;
  *   - txf_push may use the slot freed by an engine PULL in the same cycle;
- *   - restart has priority over everything the engine does in that cycle;
+ *   - restart has priority over everything the engine does in that cycle, except pin
+ *     drives (out_*), which restart does not touch;
+ *   - pin_release clears out_* (raw pin ownership and stored values) and wins over the
+ *     engine's own drives in that cycle;
  *   - exec_valid / step are only legal while the engine is disabled.
  */
 `default_nettype none
@@ -20,6 +23,7 @@ module pe_engine (
     // ---- host side ----
     input  wire         en,
     input  wire         restart,
+    input  wire         pin_release, // CTRL[10:8]: clear pin ownership and pin values
     input  wire         cfg_we,
     input  wire [3:0]   cfg_addr,
     input  wire [15:0]  cfg_wdata,
@@ -48,6 +52,8 @@ module pe_engine (
     output reg          flag_val,
     output reg          irq,
     output reg          push_drop,   // noblock PUSH dropped its word this cycle
+    output wire [14:0]  allow,       // cfg 11 ALLOW: may own pins 5..19 effectively
+    output wire         pin_denied,  // this cycle drives a pin 5..19 outside ALLOW
     output wire [127:0] dbg
 );
 
@@ -149,15 +155,20 @@ module pe_engine (
   // config registers (written by host; not affected by restart)
   // ------------------------------------------------------------------
   reg [15:0] cfg [0:10];
+  reg [14:0] allow_q;                // cfg 11 (ALLOW), reset: every pin 5..19
   integer ci;
   always @(posedge clk) begin
     if (!rst_n) begin
       for (ci = 0; ci < 11; ci = ci + 1) cfg[ci] <= 16'h0;
       cfg[0] <= 16'h1;
+      allow_q <= 15'h7FFF;
     end else if (cfg_we && cfg_addr < 4'd11) begin
       cfg[cfg_addr] <= cfg_wdata;
+    end else if (cfg_we && cfg_addr == 4'd11) begin
+      allow_q <= cfg_wdata[14:0];
     end
   end
+  assign allow = allow_q;
 
   wire [15:0] r0 = cfg[0], r1 = cfg[1], r2 = cfg[2], r3 = cfg[3], r4 = cfg[4];
   wire [15:0] r5 = cfg[5], r6 = cfg[6], r7 = cfg[7], r8 = cfg[8], r9 = cfg[9];
@@ -279,6 +290,7 @@ module pe_engine (
   reg [15:0] v, data, osr_src, strm, m;
   reg [4:0]  cnt_src;
   reg [39:0] dr;
+  reg [19:0] drv_any;                 // every pin driven this cycle (value or direction)
   reg        ed_valid, ed_dirs;
   reg [4:0]  ed_base, ed_cnt;
   reg [15:0] ed_val;
@@ -294,7 +306,7 @@ module pe_engine (
     stall = 1'b0; take = 1'b0; jaddr = 5'd0; feed = 1'b0; strm = 16'h0; nbits = 5'd0;
     ed_valid = 1'b0; ed_dirs = 1'b0; ed_base = 5'd0; ed_cnt = 5'd0; ed_val = 16'h0;
     v = 16'h0; data = 16'h0; osr_src = osr; cnt_src = osr_cnt; m = 16'h0;
-    will_push = 1'b0; dr = 40'h0;
+    will_push = 1'b0; dr = 40'h0; drv_any = 20'h0;
     n_lc_lvl = lc_lvl; n_lc_last = lc_last; n_lc_stuff = lc_stuff;
     n_lc_half = lc_half; n_lc_h1 = lc_h1; n_lc_run = lc_run;
     lc_act = 1'b0; lc_hold = 1'b0; lc_b = 1'b0; lc_s = 1'b0; lc_raw = 1'b0;
@@ -318,6 +330,7 @@ module pe_engine (
       // ---- side-set: applied at issue, even if the instruction stalls ----
       if (side_en) begin
         dr = drv(side_base, {2'b0, sc}, {13'b0, sv});
+        drv_any = drv_any | dr[39:20];
         if (side_pindir) begin
           n_oe_val = (n_oe_val & ~dr[39:20]) | dr[19:0];
           n_oe_own = n_oe_own | dr[39:20];
@@ -583,6 +596,7 @@ module pe_engine (
       end else begin
         if (ed_valid) begin
           dr = drv(ed_base, ed_cnt, ed_val);
+          drv_any = drv_any | dr[39:20];
           if (ed_dirs) begin
             n_oe_val = (n_oe_val & ~dr[39:20]) | dr[19:0];
             n_oe_own = n_oe_own | dr[39:20];
@@ -609,9 +623,11 @@ module pe_engine (
   wire tx_push_ok = txf_push && (!txf_full || tx_pop);
   wire rx_pop_ok  = rxf_pop && rxf_nempty;
   assign txf_rej  = txf_push && !tx_push_ok;
+  // drive outside ALLOW (pins 0..4 are inputs only: never denied); raw state still updates
+  assign pin_denied = |(drv_any[19:5] & ~allow_q);
 
   always @(posedge clk) begin
-    if (!rst_n) begin
+    if (!rst_n || pin_release) begin
       out_val <= 20'h0; out_own <= 20'h0; oe_val <= 20'h0; oe_own <= 20'h0;
     end else begin
       out_val <= n_out_val; out_own <= n_out_own; oe_val <= n_oe_val; oe_own <= n_oe_own;

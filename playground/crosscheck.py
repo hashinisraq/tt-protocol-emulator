@@ -8,7 +8,10 @@
   * N // 3 random host-command scenarios through Chip.cycle: every host command incl.
     WR_GLB / RD_GLB at any address, invalid commands and engines, SPI aborts: pins, read
     data, ERR and FLAGS every cycle.
-  * directed host-command scenarios: valid accesses, invalid addresses, W1C, each error.
+  * directed host-command scenarios: valid accesses, invalid addresses, W1C, each error,
+    and every pin-ownership scenario of model/test_pin_ownership.py (op for op).
+  Compared every clock: pins, read data, ERR, PIN_CONFLICT, FLAGS (cycle mode); pins,
+  read data, PIN_CONFLICT (random mode).
 
     python3 playground/crosscheck.py [N]"""
 import glob
@@ -72,7 +75,7 @@ def host_scenario(seed):
         elif r < 0.32:
             op = [RD_GLB, 0, rng.getrandbits(8), 0]
         elif r < 0.40:
-            op = [WR_GLB, 0, rng.choice([2, 3, 4, 4, rng.getrandbits(8)]), rng.getrandbits(16)]
+            op = [WR_GLB, 0, rng.choice([2, 3, 4, 4, 5, rng.getrandbits(8)]), rng.getrandbits(16)]
         elif r < 0.42:
             op = [rng.randrange(12, 16), e, rng.getrandbits(8), rng.getrandbits(16)]
         elif r < 0.45:
@@ -82,7 +85,7 @@ def host_scenario(seed):
         elif r < 0.47:
             op = [WR_CFG, e, rng.choice([11, 12, 15, 17, 27]), rng.getrandbits(16)]
         elif r < 0.475:
-            op = [CTRL, 0, 0, (rng.getrandbits(3) << 4) | rng.getrandbits(3)]
+            op = [CTRL, 0, 0, (rng.getrandbits(3) << 8) | (rng.getrandbits(3) << 4) | rng.getrandbits(3)]
         elif r < 0.49:
             op = [rng.choice([EXEC, STEP]), e, 0, rng.getrandbits(16)]
         ops.append([ui, uio, op, rng.random() < 0.01])
@@ -98,6 +101,7 @@ def directed_scenarios():
     def eng(src=".wrap_target\n nop\n.wrap", **regs):
         p = assemble(src)
         r = [1] + [0] * (N_CFG_REGS - 1)
+        r[11] = 0x7FFF                               # ALLOW reset value
         r[6] = p.wrap_bottom | (p.wrap_top << 5)
         for k, v in regs.items():
             r[k] = v
@@ -135,7 +139,29 @@ def directed_scenarios():
                  ([EXEC, 1, 0, 0xC025], False), ([RD_DBG, 1, 1, 0], False), ([RD_GLB, 0, 4, 0], False),
                  ([WR_GLB, 0, 4, 0xFFFF], False), ([RD_STATUS, 0, 0, 0], False)])
     flagrace = (idle * 3 + [([WR_GLB, 0, 3, 0x08], False), ([WR_GLB, 0, 2, 0x18], False)] + idle * 2)
-    return [sc("valid accesses", [eng(), eng(), eng()], 0, valid),
+    pin = []
+    import test_pin_ownership as T
+
+    class Rec(Chip):
+        def __init__(self, n):
+            super().__init__(n)
+            self.ops = []
+
+        def cycle(self, ui_in=0, uio_in=0, op=None, spi_abort=False):
+            self.ops.append(op)
+            return super().cycle(ui_in, uio_in, op, spi_abort)
+
+    blank = {"imem": [0] * 32, "regs": [1] + [0] * (N_CFG_REGS - 2) + [0x7FFF]}
+    for name in sorted(n for n in dir(T) if n.startswith("test_")):
+        rec, orig = [], T.Chip
+        T.Chip = lambda n, rec=rec: rec.append(Rec(n)) or rec[-1]       # noqa: E731
+        try:
+            getattr(T, name)()
+        finally:
+            T.Chip = orig
+        pin.append(sc("pins: " + name, [blank, blank, blank], 0,
+                      [(list(op) if op else None, False) for op in rec[0].ops]))
+    return pin + [sc("valid accesses", [eng(), eng(), eng()], 0, valid),
             sc("invalid addresses and commands", [eng(), eng(), eng()], 0, invalid),
             sc("ERR W1C, event wins", [drop, eng(), eng()], 1, w1c),
             sc("PUSH_DROP vs restart", [slow_drop, eng(), eng()], 1, restart),
@@ -154,7 +180,7 @@ def run_python(sc):
     if sc.get("mode") == "cycle":
         for ui, uio, op, ab in sc["ops"]:
             out, rd = chip.cycle(ui, uio, tuple(op) if op else None, spi_abort=ab)
-            trace.append(list(out) + [rd, chip.err, chip.flags_q])
+            trace.append(list(out) + [rd, chip.err, chip.pin_conflict, chip.flags_q])
         return trace
     for ui, uio, op in sc["ops"]:
         rd = None
@@ -162,7 +188,7 @@ def run_python(sc):
             chip.host(WR_TXF, op[1], 0, op[2])
         elif op and op[0] == "pop":
             rd = chip.host(RD_RXF, op[1])
-        trace.append(list(chip.step(ui, uio)) + [rd])
+        trace.append(list(chip.step(ui, uio)) + [rd, chip.pin_conflict])
     return trace
 
 

@@ -18,7 +18,7 @@ from sim import CFG_FIELDS, N_CFG_REGS  # noqa: E402
 from protocols import i2c_word, i2c_wired_and, I2CTarget  # noqa: E402
 
 NOP, WR_IMEM, WR_CFG, WR_TXF, RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG, WR_GLB, RD_GLB = range(12)
-G_FLAGS_SET, G_FLAGS_CLR, G_ERR = 2, 3, 4
+G_FLAGS_SET, G_FLAGS_CLR, G_ERR, G_PIN_CONFLICT = 2, 3, 4, 5
 PROG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "programs")
 
 
@@ -29,6 +29,7 @@ def prog(name):
 
 def cfg_regs(p, **fields):
     regs = [0] * N_CFG_REGS
+    regs[11] = 0x7FFF                    # ALLOW reset value: every pin 5..19
     allf = dict(clkdiv_int=1, wrap_bottom=p.wrap_bottom, wrap_top=p.wrap_top,
                 side_count=p.side_count, side_opt=p.side_opt, side_pindir=p.side_pindir)
     allf.update(fields)
@@ -289,3 +290,36 @@ async def test_global_regs_via_spi(dut):
     assert await h.read(RD_GLB, 0, G_ERR) == 0
     assert not (await h.frame(NOP)) & (1 << 12)
     dut._log.info("global registers over SPI ok")
+
+
+@cocotb.test()
+async def test_pin_ownership_via_spi(dut):
+    """Pin ownership over the real SPI port and the real pads: ALLOW masking, raw ownership
+    readback (RD_DBG 7 / 8), PIN_CONFLICT / CONFLICT_ANY, PIN_DENIED and release."""
+    h = Host(dut)
+    await h.start()
+    set1 = 0xC001                                     # set pins, 1
+    set_cfg = lambda base: base                       # noqa: E731  (SET_BASE, SET_COUNT 1 << 5)
+    for e in (0, 1):
+        await h.frame(WR_CFG, e, 3, set_cfg(5) | (1 << 5))     # SET_BASE = 5 (uo[0]), 1 pin
+    await h.frame(EXEC, 0, 0, set1)
+    assert int(dut.uo_out.value) & 1 == 1
+    assert await h.read(RD_DBG, 0, 7) == 1 and await h.read(RD_DBG, 0, 8) == 0
+    await h.frame(EXEC, 1, 0, 0xC000)                 # engine 1: set pins, 0 -> conflict
+    assert int(dut.uo_out.value) & 1 == 0             # higher engine wins
+    assert await h.read(RD_GLB, 0, G_PIN_CONFLICT) == 1
+    assert await h.read(RD_GLB, 0, G_ERR) == 1 << 11              # CONFLICT_ANY
+    await h.frame(WR_CFG, 1, 11, 0x7FFE)              # revoke pin 5 from engine 1
+    assert int(dut.uo_out.value) & 1 == 1             # engine 0's stored value again
+    assert await h.read(RD_DBG, 1, 7) == 1            # raw ownership unchanged
+    await h.frame(WR_GLB, 0, G_PIN_CONFLICT, 0xFFFF)
+    assert await h.read(RD_GLB, 0, G_PIN_CONFLICT) == 0
+    assert await h.read(RD_GLB, 0, G_ERR) == 0        # no PIN_DENIED from the ALLOW write
+    await h.frame(EXEC, 1, 0, set1)                   # drive outside ALLOW
+    assert await h.read(RD_GLB, 0, G_ERR) == 1 << 13              # PIN_DENIED[1]
+    assert int(dut.uo_out.value) & 1 == 1
+    await h.frame(WR_GLB, 0, G_ERR, 0xFFFF)
+    await h.frame(CTRL, 0, 0, 0b001 << 8)             # release engine 0
+    assert int(dut.uo_out.value) & 1 == 0
+    assert await h.read(RD_DBG, 0, 7) == 0 and await h.read(RD_GLB, 0, G_ERR) == 0
+    dut._log.info("pin ownership over SPI ok")
