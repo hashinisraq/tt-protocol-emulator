@@ -88,6 +88,14 @@ The README numbers (44.3 %, 38,655 cells, 3,105 flip-flops, 2.8 m, slacks +20.5/
 do not match this run and are from an earlier run; they stay unverified until the artifact
 is read.
 
+**Toolchain moved after this record.** The tt-gds-action tag `ttihp27a` was moved upstream
+(action `c3bc88b` -> `715292c`, LibreLane 3.1.0.dev8 -> 3.1.0rc1, Yosys 0.70 -> 0.71, same PDK).
+A re-run of this same commit (CI run 48361191246, tag `baseline-step0`) with the new tools gives
+47.76 % utilisation, 42,134 cells, 0 setup/hold violations, worst setup slack +24.60 / +11.90 /
++19.82 ns (fast / slow / typ); it is the like-for-like reference for later steps
+(docs/ppa_plan.md). To reproduce the original numbers exactly, the action must be pinned to
+`c3bc88b5690120c76e1dbd802544452cd36fa40c`.
+
 ## Configuration and constraints
 
 - `src/config.json`: `CLOCK_PERIOD` 33.333, `PL_TARGET_DENSITY_PCT` 60, `RUN_CTS` 1, IHP IO pad

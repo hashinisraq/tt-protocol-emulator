@@ -116,4 +116,63 @@ New and changed Step 1 paths (slow corner):
 | SPI `rd_latch` | 29.684 ns | 29.499 ns | RD_GLB leg added to the host read mux |
 | SPI `tx_sr` | 31.456 ns | 31.489 ns | status bit 12 into the MISO snapshot |
 
-Routed timing for Step 1: pending a GDS run of the Step 1 commit.
+### Step 1 routed (CI GDS runs)
+
+The Tiny Tapeout action tag `ttihp27a` was moved upstream between the original baseline run
+and Step 1: run 47978502356 used LibreLane 3.1.0.dev8 / Yosys 0.70 (action `c3bc88b`), the two
+runs below use LibreLane 3.1.0rc1 / Yosys 0.71 (action `715292c`), same PDK (`e73adb40`).
+Like-for-like comparison is therefore **baseline re-run vs Step 1**; the original run is
+listed to show the effect of the tool change.
+
+| Item | Original baseline (47978502356) | Baseline re-run (48361191246) | Step 1 (48365034930) | Step 1 - re-run |
+|---|---|---|---|---|
+| Commit | `85dcef8` | `85dcef8` (tag `baseline-step0`) | `d176db7` | |
+| Synthesis area | 511,921.85 µm² | 509,008.41 µm² | 516,170.64 µm² | +7,162.23 µm² (+1.41 %) |
+| Flip-flops | 3,156 | 3,156 | 3,168 | +12 |
+| Std cells without fill | 42,574 | 42,134 | 42,721 | +587 |
+| Std-cell area without fill | 579,740.71 µm² | 577,057.22 µm² | 585,133.11 µm² | +8,075.89 µm² |
+| Utilisation (core 1,208,172.67 µm²) | 47.98 % | 47.76 % | **48.43 %** | +0.67 points |
+| DPL utilisation | 47.9 % | 47.6 % | 48.2 % | |
+| Global-route overflow | 273 | 438 | 0 | |
+| Detailed-route DRC violations | 0 | 0 | 0 | |
+| Wire length | 2,505,805 µm | 2,503,694 µm | 2,349,589 µm | -6.2 % |
+| Antenna diodes | 299 | 303 | 469 | +166 |
+| Setup violations (fast / slow / typ) | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | none new |
+| Hold violations (fast / slow / typ) | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | none new |
+| Worst setup slack, all paths, fast / slow / typ (1) | not printed | +21.584 / +11.901 / +18.852 ns | +21.887 / +14.392 / +19.340 ns | +0.30 / +2.49 / +0.49 ns |
+| Worst setup slack, reg-to-reg, fast / slow / typ (1) | not printed | +29.603 / +11.901 / +19.822 ns | +29.619 / +14.392 / +21.916 ns | |
+| Fmax estimate fast / slow / typ (LibreLane) | not printed | 114.46 / 46.66 / 74.01 MHz | 129.81 / 52.79 / 84.10 MHz | |
+| Worst hold slack fast / slow / typ (1) | positive, < 1 ns (all corners) | +0.110 / +0.632 / +0.302 ns | +0.096 / +0.632 / +0.296 ns | -0.014 / 0 / -0.006 ns |
+| Setup / hold TNS | 0 / 0 | 0 / 0 | 0 / 0 | (no violating paths) |
+| Max-cap violations fast / slow / typ (pins) | 81 / 78 / 79 | 110 / 107 / 108 | 52 / 52 / 52 | (2) |
+| Max-slew violations fast / slow / typ (pins) | 0 / >= 10 / 8 | 10 / 384 / 36 | 1 / 166 / 2 | (2) |
+| Max-fanout violations (pins, all corners) | not printed | 53 | 66 | (2) |
+| Magic DRC / LVS / antenna | pass / pass / pass | pass / pass / pass | pass / pass / pass | |
+| Precheck | pass | pass | pass | |
+| Gate-level test | 4/4 | 4/4 | 5/5 (incl. global registers) | |
+
+(1) From `metrics.json` and the post-route STA reports (`55-openroad-stapostpnr`) of both
+runs. An earlier version of this table derived slack from the Fmax estimate as
+33.333 ns - 1/f; that is only right at the slow corner, LibreLane computes the estimate
+differently, so those fast/typ values were wrong and are replaced here. The worst fast/typ
+setup paths start at the `rst_n` input port (input delay from the default SDC).
+(2) Per-net classification (new / fixed / unchanged, by logical net, not by instance name)
+and all worst paths with RTL start/end points: [routed/step1_vs_baseline.md](routed/step1_vs_baseline.md).
+Summary at the slow corner: max cap 40 -> 21 logical nets (17 unchanged, 4 new, 23 fixed);
+max slew 53 -> 17 (9 unchanged, 8 new, 44 fixed); max fanout 24 -> 31 (16 unchanged, 15 new,
+8 fixed). The unchanged ones are the host bus `h_data[15:0]` and `rst_n` trees, which fan out
+to most of the ~3,160 flip-flops; the new and fixed ones are in the same existing families
+(host command / address decode into engine state and pin-drive registers, engine config
+decode) and differ by placement. No new max-cap or max-slew net involves a Step 1 register.
+Three new max-fanout pins (fanout 9 against a limit of 8) are host write-decode buffers whose
+fan-out cone now also includes `ERR[0]` / `ERR[2]` (TXF_OVF): Step 1 added one load to an
+already large decode net.
+
+Reading: the +12 flip-flops and +1.4 % synthesis area match the pre-layout estimate; routed
+area +0.67 utilisation points. Routed setup slack is better in Step 1 at every corner; that
+is place-and-route variation (the routing result differs a lot run to run: overflow 438 vs 0,
+wire length -6 %), not an effect of the logic added; the pre-layout STA comparison (0.4-0.9 ns
+cost) remains the evidence for the incremental logic cost. No setup or hold violation in any
+run; worst hold slack +0.096 ns (fast corner, Step 1) vs +0.110 ns (baseline). Design-rule
+violations (max slew/cap/fanout) exist in every run and are dominated by the host-bus and
+reset trees; they are LibreLane warnings, not timing failures, and precheck passes.

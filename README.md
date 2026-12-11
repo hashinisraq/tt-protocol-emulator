@@ -199,17 +199,20 @@ python3 model/asm.py programs/uart_tx.asm
 
 ## Implementation results
 
-Final Tiny Tapeout / LibreLane run (3 engines): `gds`, `precheck` (10/10) and gate-level
-tests (4/4) pass.
+Latest Tiny Tapeout / LibreLane run (3 engines, commit `d176db7`, CI run 48365034930,
+LibreLane 3.1.0rc1): `gds`, `precheck` and gate-level tests (5/5) pass; Magic DRC, LVS and
+antenna checks pass. Comparison with the baseline: [docs/ppa_plan.md](docs/ppa_plan.md),
+per-net detail in [docs/routed/step1_vs_baseline.md](docs/routed/step1_vs_baseline.md).
 
 | Item | Value |
 |---|---|
 | Process / area | IHP SG13CMOS5L, 8x4 tiles (about 1.0 mm²) |
 | Engines | 3 (4 exceeded 8x4 placement density, see [docs/isa.md §11](docs/isa.md)) |
-| Utilisation | 44.3 % (38,655 cells, 3,105 flip-flops, wire length 2.8 m) |
-| Clock (sign-off) | 30 MHz, all corners (CLOCK_PERIOD 33.333 ns), hold met in all corners |
-| Setup slack at 30 MHz | fast +20.5 ns, typical +16.2 ns, slow +6.4 ns |
-| Fmax per corner | fast ~78 MHz, typical ~58 MHz, slow ~37 MHz |
+| Utilisation | 48.4 % (42,721 cells without fill, 3,168 flip-flops, wire length 2.35 m) |
+| Clock (sign-off) | 30 MHz, all corners (CLOCK_PERIOD 33.333 ns), 0 setup and 0 hold violations in all corners |
+| Setup slack at 30 MHz | fast +21.9 ns, typical +19.3 ns, slow +14.4 ns (worst of all paths, post-route STA) |
+| Hold slack | fast +0.10 ns, typical +0.30 ns, slow +0.63 ns |
+| Fmax estimate (LibreLane) | fast 129.8 MHz, typical 84.1 MHz, slow 52.8 MHz |
 
 ![Layout](docs/layout.jpg)
 
