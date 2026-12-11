@@ -10,7 +10,7 @@ full-chip SPI test.
 
 | File | Mutants | Killed | Survived | Invalid |
 |---|---|---|---|---|
-| pe_core.v | 145 | 137 | 8 | 1 (generate loop bound, does not elaborate) |
+| pe_core.v | 145 | 135 | 9 | 1 (does not compile) |
 | pe_engine.v | 15 | 12 | 3 | 0 |
 | **total** | 160 | 147 (incl. 1 hang, 2 by the SPI test) | 12 | 1 |
 
