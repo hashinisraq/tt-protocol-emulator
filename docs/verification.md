@@ -9,16 +9,16 @@ reproduce it is given in each section and collected in §10.
 | Layer | Question it answers | Result |
 |---|---|---|
 | Golden model | Does a program do what the spec says, against an independent device model? | 46 protocol and feature tests |
-| RTL lockstep | Does the RTL do exactly what the model does, every clock? | 26 directed tests, 0 mismatches |
-| Constrained random | ... also on random programs, configs, pins and host traffic? | 100 seeds x 4,000 cycles, 0 mismatches |
-| Full chip over SPI | Does it work through the real host port, also as a gate netlist? | 4 tests, RTL and gate level |
-| Host driver | Does the host library drive the chip correctly? | 7 tests on the model behind the SPI frame protocol |
+| RTL lockstep | Does the RTL do exactly what the model does, every clock? | 31 directed tests, 0 mismatches |
+| Constrained random | ... also on random programs, configs, pins and host traffic? | 100 seeds x 4,000 cycles, plus global-register and pin-ownership random runs (8 seeds x 3,000 cycles each), 0 mismatches |
+| Full chip over SPI | Does it work through the real host port, also as a gate netlist? | 6 tests, RTL and gate level |
+| Host driver | Does the host library drive the chip correctly? | 8 tests on the model behind the SPI frame protocol |
 | Third-party RTL | Does the I2C program talk to RTL nobody on the project wrote? | OpenCores `i2cSlave`, passes (local check) |
 | Formal proofs | Do key properties hold for every input, not only tested ones? | 3 proofs, unbounded (k-induction) |
-| Code coverage | How much of the RTL do the tests reach? | line 99-100 %, branch 100 %, toggle 95-97 % |
-| Mutation testing | If a bug is inserted on purpose, does a test notice? | 180 of 194 valid mutants killed (92.8 %); the 14 survivors have no visible effect |
+| Code coverage | How much of the RTL do the tests reach? | line 99-100 %, branch 97-100 %, toggle 90-95 % (§6) |
+| Mutation testing | If a bug is inserted on purpose, does a test notice? | baseline: 180 of 194 valid mutants killed (92.8 %); the 14 survivors have no visible effect. Not yet re-run on Step 1 / 3a logic |
 | Independent decoding | Does an outside decoder agree with the waveforms? | sigrok: 23 of 25 cases, 2 decoder limits |
-| Physical sign-off | Does the layout meet timing and the shuttle rules? | gds, precheck 10/10, gate-level 4/4 (README) |
+| Physical sign-off | Does the layout meet timing and the shuttle rules? | Step 1: gds, precheck, DRC, LVS, antenna pass, gate-level 5/5 (README, ppa_plan.md) |
 
 ## 2. Golden model and reference devices
 

@@ -41,7 +41,7 @@ step tt_top_spi        bash -c "cd test && make clean && make && python3 -m coco
 step host_driver       python3 host/test_host.py
 for e in examples/0*.py; do step "example_$(basename "$e" .py)" python3 "$e"; done
 step playground_xcheck python3 playground/crosscheck.py 300
-step formal            bash verif/formal/run_formal.sh
+step formal            env -u OUT bash verif/formal/run_formal.sh   # its own OUT (build dir)
 step lint              verilator --lint-only -Wall -Wno-DECLFILENAME -Isrc --top-module tt_um_hashinisraq_protoemu \
                          src/project.v src/pe_host_spi.v src/pe_core.v src/pe_engine.v
 [ "${RUN_COVERAGE:-0}" = 1 ] && step coverage bash verif/coverage/run_coverage.sh

@@ -60,23 +60,24 @@ itself checked against references that share no code with it.
 | Layer | Result |
 |---|---|
 | Golden model vs independent reference devices | 46 tests |
-| RTL vs model in lockstep, every register and pin compared every clock | 26 directed tests, 0 mismatches |
+| RTL vs model in lockstep, every register and pin compared every clock | 31 directed tests, 0 mismatches |
 | Constrained random lockstep (random programs, configs, pins, host traffic) | 100 seeds x 4,000 clocks, 0 mismatches |
-| Full chip over the SPI host port, RTL and gate level | 4 tests |
+| Full chip over the SPI host port, RTL and gate level | 6 tests |
 | Formal proofs (k-induction, unbounded): host frame decode, FIFOs, line-coder stuffing, pin ownership, flags | 3 of 3 proved |
-| Code coverage | line 99-100 %, branch 100 %, toggle 95-97 % |
+| Code coverage | line 99-100 %, branch 97-100 %, toggle 90-95 % |
 | Mutation testing | 180 of 194 valid mutants killed; the 14 survivors checked by hand, none has a visible effect |
 | Independent decoders (sigrok) | 23 of 25 cases; 2 are decoder limits, documented |
-| Browser model vs Python model | 300 random scenarios, 251,200 clocks, 0 mismatches |
+| Browser model vs Python model | 421 scenarios (300 random, 100 random host-command, 21 directed), 334,097 clocks, 0 mismatches |
 
 Details: [verification.md](verification.md).
 
 ## 5. Silicon results
 
-Last complete LibreLane run (3 engines, before the line coder): `gds`, precheck and
-gate-level tests pass; 44.3 % utilisation; 30 MHz sign-off in all corners with setup slack
-+6.4 ns at the slow corner (Fmax about 37 MHz slow, 58 MHz typical). The line coder adds
-about 3 % cell area; its GDS result is in the README.
+Last signed-off LibreLane run (Step 1, `d176db7`, CI run 48365034930): `gds`, precheck,
+DRC, LVS, antenna and gate-level tests pass; 48.43 % utilisation; 30 MHz sign-off in all
+corners with setup slack +21.887 / +19.340 / +14.392 ns (fast / typ / slow) and hold slack
++0.096 ns at the fast corner (Fmax estimate 129.8 / 84.1 / 52.8 MHz). Per-step results:
+[ppa_plan.md](ppa_plan.md).
 
 ## 6. Flexibility, tested honestly
 

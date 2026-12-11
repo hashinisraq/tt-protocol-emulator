@@ -1,7 +1,7 @@
-# Protocol Emulator ISA — Spec v0.1
+# Protocol Emulator: ISA and host interface specification
 
 Project: `tt_um_hashinisraq_protoemu` · Target: Tiny Tapeout IHP CMOS5L, 8x4 tiles
-Status: v0.1 decisions locked — 16-bit data, 3 engines on silicon (core supports N=1..4), 32-bit host frames.
+Status: decisions locked: 16-bit data, 3 engines on silicon (core supports N=1..4), 32-bit host frames.
 Golden model: `model/sim.py` is the executable reference for every rule below.
 
 ---
@@ -355,7 +355,7 @@ coder). A drive event sets the raw ownership of the driven pins and stores the v
 
 ### 10.1 UART TX (8N1)
 
-Config: CLKDIV = f_clk / (8 × baud) → 60 MHz / (8 × 115200) = 65.10
+Config: CLKDIV = f_clk / (8 × baud) → 30 MHz / (8 × 115200) = 32.55
 SIDE_COUNT=1, SIDE_OPT=1, SIDE_BASE = OUT_BASE = TX pin, OUT_SHR=1 (LSB first)
 
 ```
@@ -396,7 +396,7 @@ pull low). One TX word per byte: `[15]` START/repeated START, `[14]` STOP,
 `[13:6]` byte (0xFF to read), `[5]` 9th bit (1 = release for target ACK / NACK,
 0 = controller ACK). One RX word per byte: `[8:1]` sampled SDA, `[0]` 9th bit
 (0 = ACK). Every SCL release waits on `WAIT 1 gpio SCL`, so clock stretching works.
-SCL period = 18 ticks (100 kHz at 60 MHz: CLKDIV = 33.33).
+SCL period = 18 ticks (100 kHz at 30 MHz: CLKDIV = 16.67).
 
 Verified against two independent targets:
 - a behavioral I2C target (model/protocols.py), in the model and in RTL lockstep:
@@ -425,7 +425,7 @@ OUT/IN/side-set mechanics as SPI.
 ### 10.7 WS2812 / NeoPixel — `programs/ws2812.asm` (4 instructions)
 
 800 kHz single-wire LED protocol: bit = 10 ticks ('1' = 7 high, '0' = 2 high) at
-8 MHz ticks, i.e. CLKDIV = 7.5 at 60 MHz (fractional divider). One TX word per color
+8 MHz ticks, i.e. CLKDIV = 3.75 at 30 MHz (fractional divider). One TX word per color
 byte; an empty FIFO holds the line low, which latches the LEDs.
 
 ### 10.8 Batch A programs
@@ -554,7 +554,7 @@ Measured (Yosys + IHP sg13g2 typical library, flop-based IMEM):
 | Engines | Cell area | Cells | Result in 8x4 (≈1.0 mm²) |
 |---|---|---|---|
 | 4 | ~487,000 µm² | 29.8K | fails global placement at 60% target density |
-| 3 + line coder | ~371,000 µm² | - | **current build** (December 2026), GDS run pending |
+| 3 + line coder + global registers (Step 1) | ~372,500 µm² | 42.7K placed | **current build** (December 2026): 48.43 % utilisation after place and route; per-step deltas in [ppa_plan.md](ppa_plan.md) |
 | 3 | ~359,000 µm² | 38.7K | silicon build before the line coder: 44.3 % utilisation after place and route |
 | 2 | ~248,000 µm² | 15.0K | first silicon build: 27.6 % utilisation after place and route, about 30 % of the die empty |
 
@@ -595,15 +595,16 @@ Post-layout STA (LibreLane):
 |---|---|---|---|---|---|
 | 60 MHz attempt | 16.667 ns | +6.1 ns | +0.3 ns | -9.3 ns | failed setup in the slow corner only |
 | sign-off, 2 engines | 33.333 ns | +21.0 ns | +17.2 ns | +7.7 ns | all corners met, hold met |
-| **sign-off, 3 engines** | **33.333 ns** | +20.5 ns | +16.2 ns | +6.4 ns | **all corners met, hold met (worst +0.11 ns, fast)** |
+| sign-off, 3 engines (before the line coder) | 33.333 ns | +20.5 ns | +16.2 ns | +6.4 ns | all corners met, hold met (worst +0.11 ns, fast) |
+| **sign-off, Step 1 (`d176db7`, CI run 48365034930)** | **33.333 ns** | +21.887 ns | +19.340 ns | +14.392 ns | **all corners met; hold +0.096 / +0.296 / +0.632 ns (fast / typ / slow)** |
 
-Fmax at sign-off (3 engines): fast ~78 MHz, typical ~58 MHz, slow ~37 MHz. The chip is specified at
-30 MHz across corners.
+Fmax estimate at the Step 1 sign-off (LibreLane): fast 129.8 MHz, typical 84.1 MHz, slow
+52.8 MHz. The chip is specified at 30 MHz across corners.
 
-3 engines: utilisation 44.3 % (38,655 cells, 3,105 flip-flops, 2,863 hold-fix delay cells,
-wire length 2.8 m). gds job 3 h 1 min, whole workflow 4 h 11 min (limit 6 h per job).
-Remaining warnings: max-slew (714, slow corner; 55 typical, 5 fast) and max-cap (195),
-to be reduced before freeze.
+Step 1: utilisation 48.43 % (42,721 placed cells, 3,168 flip-flops, 2,915 hold buffers,
+routed wire length 2.35 m). Design-rule warnings (LibreLane checker, not timing failures,
+precheck passes): max slew 166 (slow corner), max cap 52, max fanout 66; tracked per step in
+[ppa_plan.md](ppa_plan.md).
 
 ## 13. Open decisions
 
@@ -613,5 +614,6 @@ to be reduced before freeze.
 4. IMEM: flops first; SRAM only if area forces it.
 5. Free die area: used for the 3rd engine. A USB/CAN helper (hardware destuffing and CRC
    append) is no longer planned.
-6. Layout before freeze: clean up max slew / max cap warnings. Placement density stays at
-   60 % (3 engines need the margin).
+6. Layout: placement density stays at 60 % (3 engines need the margin). Tracked every step
+   ([ppa_plan.md](ppa_plan.md)): fast-corner hold slack (+0.096 ns at Step 1) and the max-fanout
+   pins of the host write-decode buffers.

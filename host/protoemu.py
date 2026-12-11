@@ -267,7 +267,8 @@ class SimTransport:
     """The cycle-accurate model (model/sim.py) behind the host SPI interface.
 
     clocks_per_frame: chip clocks that pass per SPI frame (default 340: 32 bits at SCK =
-    f_clk/10 plus CS gaps; at the recommended 2.5 MHz SCK on a 30 MHz clock it is about 400). device(chip) is called every clock and returns
+    3 MHz on a 30 MHz clock plus CS gaps; at the recommended 2.5 MHz SCK it is about 400).
+    device(chip) is called every clock and returns
     (pins_lo, uio_in): pins_lo = engine input pins 0..4 (ui[3..7]), uio_in = uio[7:0].
     It can read the chip outputs with chip.outputs() -> (uo, uio_out, uio_oe).
     """
