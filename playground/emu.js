@@ -246,6 +246,10 @@
       if (this.pending !== null) {
         const [kind, instr] = this.pending; this.pending = null;
         if (kind === "exec") this.tick(instr); else { this.delay = 0; this.tick(); }
+        if (this.enabled) {                 // illegal while enabled (BAD_CMD): divider still advances
+          this.acc += 256;
+          if (this.acc >= this.clkdiv) this.acc -= this.clkdiv;
+        }
         return;
       }
       if (!this.enabled) return;

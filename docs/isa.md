@@ -252,6 +252,11 @@ original behaviour.
 | 0xB | RD_GLB | read global register ADDR[3:0] (returned on next frame) |
 | 0xC..0xF | - | invalid: BAD_CMD |
 
+EXEC / STEP to an **enabled** engine break the host rule: they set BAD_CMD and still execute
+in that cycle (EXEC: the given instruction; STEP: the next instruction, delay cleared). The
+engine's clock divider keeps counting in that cycle; if its tick falls in that cycle, the
+tick is used by the host command (no second instruction and no delay decrement that cycle).
+
 Engine commands (WR_IMEM, WR_CFG, WR_TXF, RD_RXF, EXEC, STEP, RD_DBG) to an engine that
 does not exist set BAD_CMD and do nothing (reads return 0). Bad commands never change state
 other than ERR. ADDR bits above the ones a command decodes are ignored (aliases).

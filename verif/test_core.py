@@ -1423,3 +1423,74 @@ async def test_random_pins(dut):
         dut._log.info(f"pin seed {seed}: {cycles} cycles ok, PIN_CONFLICT={m.pin_conflict:#06x} "
                       f"ERR={m.err_value():#06x}")
     dut._log.info(f"random pins: {seeds} seeds, {ls.ncycles} cycles total, 0 mismatches")
+
+
+@cocotb.test()
+async def test_exec_step_enabled_bad_cmd(dut):
+    """EXEC / STEP to an enabled engine (host rule violation): BAD_CMD is set and the
+    command still executes (docs/isa.md section 9, frozen spec 5.3). RTL and model compared
+    every clock, including the divider and delay state across the illegal command."""
+    ls = Lockstep(dut)
+    BADM = 1 << ERR_BAD_CMD
+    for clkdiv, frac in ((1, 0), (3, 0), (2, 128)):
+        await ls.reset()
+        await ls.load(0, assemble(".wrap_target\n set x, 3 [2]\n jmp x--, 1\n nop [1]\n.wrap"),
+                      clkdiv_int=clkdiv, clkdiv_frac=frac)
+        await ls.load(1, assemble(".wrap_target\n push noblock\n in pins, 4 [3]\n.wrap"),
+                      clkdiv_int=clkdiv, clkdiv_frac=frac)
+        await ls.ctrl(0b011, 0b011)
+        for k in range(24):
+            await ls.cycle(pins_lo=k & 31)
+            if k % 3 == 0:
+                op = (EXEC, k % 2, 0, rand_word(random.Random(k), False) & 0xBFFF) \
+                    if k % 6 == 0 else (STEP, k % 2, 0, 0)
+                await ls.cycle(op)
+                assert ls.model.err & BADM, op
+                await ls.cycle((WR_GLB, 0, G_ERR, 0xFFFF))
+        await ls.cycle((EXEC, 2, 0, 0xC025))                          # engine 2 disabled: legal
+        assert not ls.model.err & BADM
+    dut._log.info("EXEC/STEP to enabled engines: BAD_CMD set, command executes, RTL == model")
+
+
+@cocotb.test()
+async def test_random_exec_enabled(dut):
+    """Constrained random: random programs with random (fractional) dividers on all engines,
+    and EXEC / STEP sent to engines whether enabled or not (enabled: BAD_CMD and the command
+    executes; the divider keeps counting). RTL == model every clock."""
+    seeds = int(os.environ.get("XSEEDS", "8"))
+    cycles = int(os.environ.get("CYCLES", "3000"))
+    ls = Lockstep(dut)
+    for seed in range(seeds):
+        rng = random.Random(5000 + seed)
+        await ls.reset()
+        for e in range(N):
+            for i in range(32):
+                await ls.cycle((WR_IMEM, e, i, rand_word(rng, seed % 2 == 1)))
+            for r in range(N_CFG_REGS - 1):
+                v = rng.getrandbits(16) if r else rng.choice([1, 2, 3, 5])
+                await ls.cycle((WR_CFG, e, r, v))
+        await ls.ctrl((1 << N) - 1, rng.getrandbits(N))
+        pins_lo = uio = 0
+        for _ in range(cycles):
+            if rng.random() < 0.3:
+                pins_lo = rng.getrandbits(5)
+            if rng.random() < 0.3:
+                uio = rng.getrandbits(8)
+            e = rng.randrange(N)
+            r = rng.random()
+            op = None
+            if r < 0.08:
+                op = (EXEC, e, 0, rng.getrandbits(16))
+            elif r < 0.14:
+                op = (STEP, e, 0, 0)
+            elif r < 0.17:
+                op = (CTRL, 0, 0, (rng.getrandbits(N) << 4) | rng.getrandbits(N))
+            elif r < 0.22:
+                op = (WR_GLB, 0, 4, 0xFFFF)
+            elif r < 0.30:
+                op = (WR_TXF, e, 0, rng.getrandbits(16))
+            elif r < 0.38:
+                op = (RD_RXF, e, 0, 0)
+            await ls.cycle(op, pins_lo, uio)
+        dut._log.info(f"exec-enabled seed {seed}: {cycles} cycles ok")
+    dut._log.info(f"random EXEC/STEP to enabled engines: {seeds} seeds, {ls.ncycles} cycles, 0 mismatches")

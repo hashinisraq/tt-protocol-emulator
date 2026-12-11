@@ -22,4 +22,8 @@ prove () {   # name top depth files...
 prove host_spi fv_host_spi 6 $SRC/pe_host_spi.v fv_host_spi.v
 [ -f fv_engine.v ] && prove engine fv_engine ${ENGINE_DEPTH:-3} $SRC/pe_engine.v fv_engine.v
 [ -f fv_core.v ]   && prove core   fv_core   2 $SRC/pe_core.v $SRC/pe_engine.v fv_core.v
+# the same proofs without the host rule "EXEC / STEP only while disabled" (BAD_CMD case)
+[ -f fv_engine.v ] && prove engine_exec_any fv_engine ${ENGINE_DEPTH:-3} -DFV_EXEC_ANY $SRC/pe_engine.v fv_engine.v
+[ -f fv_core.v ]   && [ "${FV_SKIP_EXEC_ANY_CORE:-0}" != 1 ] && \
+                      prove core_exec_any fv_core 2 -DFV_EXEC_ANY $SRC/pe_core.v $SRC/pe_engine.v fv_core.v
 exit $fails

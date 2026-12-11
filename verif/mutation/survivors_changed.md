@@ -14,11 +14,21 @@ full-chip SPI test.
 | pe_engine.v | 15 | 12 | 3 | 0 |
 | **total** | 160 | 147 (incl. 1 hang, 2 by the SPI test) | 12 | 1 |
 
-Kill rate (valid mutants): 147 / 159 = **92.5 %**, below the 92.8 % target by 0.3 points.
-All 12 survivors were checked by hand and none changes behavior of the silicon build
-(N = 3); excluding them, every behavior-changing mutant was killed. The changed-lines scope
-contains more structural code (generate loops, defaults, lint wires) than the random sample
-of the baseline run, so the two percentages are not directly comparable.
+Kill rate (valid mutants): 147 / 159 = **92.5 %**, 0.3 points below the 92.8 % target.
+
+Every one of the 12 survivors is **proven equivalent** to the original RTL by a sequential
+equivalence check of the flattened `pe_core` (N = 3, as on silicon):
+`verif/mutation/equiv.sh` (Yosys `equiv_make` / `equiv_simple -seq 4` / `equiv_induct -seq 4`,
+`equiv_status -assert`). For 10 of them the whole design, outputs and every internal net, is
+proven equal. For the two `pe_engine.v:305` defaults, only the mutated engine output and the
+core wire carrying it (`flag_idx` / `flag_val`, used only when `flag_we` is set) are excluded
+from matching; everything else, all outputs included, is proven equal. No test can kill an
+equivalent mutant, so the 12 are not verification gaps. Over the non-equivalent mutants the
+score is 147 / 147.
+
+Why the raw rate is lower than the baseline's: the changed-lines scope takes every site on a
+changed line, including generate-loop guards, lint wires and default assignments that a random
+sample of the whole file dilutes.
 
 | Mutant | Change | Why it has no visible effect |
 |---|---|---|
@@ -33,10 +43,14 @@ of the baseline run, so the two percentages are not directly comparable.
 | pe_engine.v:305 (2) | defaults of `flag_idx` / `flag_val` | only used when `flag_we` is set, which always assigns them |
 | pe_engine.v:309 | default `will_push = 1` | always assigned before use (on a changed line only because `drv_any` was added to it) |
 
-Finding: the mutants `pe_core.v:208` (BAD_CMD for EXEC/STEP to an enabled engine) survive
-lockstep and formal because both assume the host rule "EXEC/STEP only while disabled"; the
-full-chip test `test_global_regs_via_spi` kills both. Gap G2/G3 follow-up: a core-level
-property for this BAD_CMD case needs a harness without that assumption.
+Finding (closed): the mutants `pe_core.v:208` (BAD_CMD for EXEC/STEP to an enabled engine)
+first survived lockstep and formal, because both assumed the host rule "EXEC/STEP only while
+disabled"; only the full-chip SPI test killed them. Now killed by four independent checks:
+model test `test_exec_step_while_enabled_executes_and_divider_runs`, lockstep tests
+`test_exec_step_enabled_bad_cmd` and `test_random_exec_enabled`, and the formal proof
+`core_exec_any` (run without the host rule). Closing this gap exposed a model/RTL
+discrepancy in that illegal case (the model froze the clock divider for the cycle, the RTL
+does not); the model was aligned to the RTL and docs/isa.md §9 now states the behavior.
 
 Possible follow-up (not needed for silicon): an N = 4 lockstep random run with CTRL[11]
 would kill pe_core.v:83 and :86.

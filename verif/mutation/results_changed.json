@@ -11,7 +11,8 @@
   "status": "survived",
   "detail": "all tests pass",
   "seconds": 409.2,
-  "seeds": 40
+  "seeds": 40,
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3)"
  },
  {
   "id": "pe_core.v:132:28",
@@ -221,7 +222,8 @@
   "status": "survived",
   "detail": "all tests pass",
   "seconds": 424.8,
-  "seeds": 40
+  "seeds": 40,
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3)"
  },
  {
   "id": "pe_core.v:172:39",
@@ -235,7 +237,8 @@
   "status": "survived",
   "detail": "all tests pass",
   "seconds": 407.2,
-  "seeds": 40
+  "seeds": 40,
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3)"
  },
  {
   "id": "pe_core.v:173:31",
@@ -1019,7 +1022,8 @@
   "status": "survived",
   "detail": "all tests pass",
   "seconds": 425.0,
-  "seeds": 40
+  "seeds": 40,
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3)"
  },
  {
   "id": "pe_core.v:207:30",
@@ -1059,7 +1063,7 @@
   "sites_total": 145,
   "mutated_line": "if ((h_cmd == EXEC && h_cmd == STEP) && h_eng == x[3:0] && en[x]) bad_cmd = 1'b1;",
   "status": "killed",
-  "detail": "killed by test/test.py test_global_regs_via_spi (EXEC to an enabled engine: lockstep and formal assume EXEC/STEP only while disabled)",
+  "detail": "killed by verif/test_core.py test_exec_step_enabled_bad_cmd, test_random_exec_enabled, formal core_exec_any, and test/test.py test_global_regs_via_spi",
   "seconds": 372.5,
   "seeds": 40,
   "formal": "passes"
@@ -1130,7 +1134,7 @@
   "sites_total": 145,
   "mutated_line": "if ((h_cmd == EXEC || h_cmd == STEP) && h_eng == x[3:0] && en[x]) bad_cmd = 1'b0;",
   "status": "killed",
-  "detail": "killed by test/test.py test_global_regs_via_spi (EXEC to an enabled engine: lockstep and formal assume EXEC/STEP only while disabled)",
+  "detail": "killed by verif/test_core.py test_exec_step_enabled_bad_cmd, test_random_exec_enabled, formal core_exec_any, and test/test.py test_global_regs_via_spi",
   "seconds": 381.2,
   "seeds": 40,
   "formal": "passes"
@@ -1484,7 +1488,8 @@
   "detail": "all tests pass",
   "seconds": 426.2,
   "seeds": 40,
-  "formal": "passes"
+  "formal": "passes",
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3)"
  },
  {
   "id": "pe_core.v:265:37",
@@ -1708,7 +1713,8 @@
   "status": "survived",
   "detail": "all tests pass",
   "seconds": 422.8,
-  "seeds": 40
+  "seeds": 40,
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3)"
  },
  {
   "id": "pe_core.v:58:25",
@@ -1918,7 +1924,8 @@
   "status": "survived",
   "detail": "all tests pass",
   "seconds": 341.5,
-  "seeds": 40
+  "seeds": 40,
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3)"
  },
  {
   "id": "pe_core.v:82:35",
@@ -1974,7 +1981,8 @@
   "status": "survived",
   "detail": "all tests pass",
   "seconds": 397.9,
-  "seeds": 40
+  "seeds": 40,
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3)"
  },
  {
   "id": "pe_core.v:84:37",
@@ -2030,7 +2038,8 @@
   "status": "survived",
   "detail": "all tests pass",
   "seconds": 393.8,
-  "seeds": 40
+  "seeds": 40,
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3)"
  },
  {
   "id": "pe_engine.v:167:23",
@@ -2101,7 +2110,8 @@
   "detail": "all tests pass",
   "seconds": 319.5,
   "seeds": 40,
-  "formal": "passes"
+  "formal": "passes",
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3, mutated net excluded: flag_idx)"
  },
  {
   "id": "pe_engine.v:305:48",
@@ -2116,7 +2126,8 @@
   "detail": "all tests pass",
   "seconds": 320.3,
   "seeds": 40,
-  "formal": "passes"
+  "formal": "passes",
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3, mutated net excluded: flag_val)"
  },
  {
   "id": "pe_engine.v:305:66",
@@ -2145,7 +2156,8 @@
   "detail": "all tests pass",
   "seconds": 343.7,
   "seeds": 40,
-  "formal": "passes"
+  "formal": "passes",
+  "equivalent": "proven (verif/mutation/equiv.sh, N = 3)"
  },
  {
   "id": "pe_engine.v:333:25",

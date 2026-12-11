@@ -126,6 +126,24 @@ def test_exec_step_while_enabled_is_bad():
     assert chip.err == 0
 
 
+def test_exec_step_while_enabled_executes_and_divider_runs():
+    """EXEC / STEP to an enabled engine: BAD_CMD, the command still executes, and the engine's
+    divider keeps counting (a tick due in that cycle is consumed by the host command)."""
+    chip = Chip(N)
+    start(chip, 0, ".wrap_target\n nop\n.wrap", clkdiv_int=3)
+    e = chip.eng[0]
+    for _ in range(7):
+        acc0 = e.acc
+        run(chip, (EXEC, 0, 0, 0xC025))                           # set x, 5
+        assert chip.err == BAD and e.x == 5
+        assert e.acc == (acc0 + 256) % (3 * 256), "divider must keep counting"
+        clear_err(chip)
+        run(chip, (EXEC, 0, 0, 0xC020))                           # set x, 0
+    acc0 = e.acc
+    run(chip, (STEP, 0, 0, 0))
+    assert chip.err == BAD and e.acc == (acc0 + 256) % (3 * 256)
+
+
 def test_rd_dbg_no_longer_aliases():
     chip = Chip(N)
     run(chip, (EXEC, 0, 0, 0xC025))                               # set x, 5

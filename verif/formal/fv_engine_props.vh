@@ -7,8 +7,12 @@
   reg f_init = 1'b1;
   always @(posedge clk) f_init <= 1'b0;
   always @* if (f_init) assume (!rst_n);
-  // host protocol rule (docs/isa.md §9): EXEC / STEP only while the engine is disabled
+  // host protocol rule (docs/isa.md §9): EXEC / STEP only while the engine is disabled.
+  // FV_EXEC_ANY drops the rule: the illegal case (BAD_CMD, command still executes) is then
+  // part of the proof as well (run_formal.sh proofs engine_exec_any / core_exec_any).
+`ifndef FV_EXEC_ANY
   always @* if (exec_valid || step) assume (!en);
+`endif
 
   wire f_ok = !f_init && rst_n;
 
@@ -142,3 +146,13 @@
   end
   always @(posedge clk) if (f_ok && $past(f_ok) && $past(pin_denied) && !$past(pin_release))
     assert (|(f_own_all[19:5] & ~$past(allow)));
+
+  // ---------------- divider (frozen spec, Step 3b section "Fractional CLKDIV") ----------------
+  // In every enabled cycle acc advances by 256 and wraps by div when it reaches it, whatever
+  // the host does in that cycle (EXEC / STEP included); restart clears it; disabled: holds.
+  always @(posedge clk) if (f_ok && $past(f_ok)) begin
+    if ($past(restart))      assert (acc == 25'd0);
+    else if (!$past(en))     assert (acc == $past(acc));
+    else if ($past(acc) + 25'd256 >= $past(div)) assert (acc == $past(acc) + 25'd256 - $past(div));
+    else                     assert (acc == $past(acc) + 25'd256);
+  end

@@ -236,6 +236,10 @@ class Engine:
             else:
                 self.delay = 0
                 self.tick()
+            if self.enabled:                  # illegal while enabled (BAD_CMD): the divider
+                self.acc += 256               # still advances; a tick due this cycle is
+                if self.acc >= self.clkdiv:   # consumed by the host instruction
+                    self.acc -= self.clkdiv
             return
         if not self.enabled:
             return
