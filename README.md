@@ -1,44 +1,226 @@
-![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg)
+![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
 
-# Tiny Tapeout Custom GDS / Analog Project Template
+# Programmable Protocol Emulator ASIC
 
-- [Read the documentation for project](docs/info.md)
+An open-source, general-purpose **protocol emulator** for the
+[Jane Street protocol emulator ASIC competition](https://blog.janestreet.com/protocol-emulator-asic-competition/),
+built on [Tiny Tapeout](https://tinytapeout.com) (IHP 130 nm CMOS5L, 8x4 tiles).
 
-## What is Tiny Tapeout?
+Instead of hardwired UART/SPI/I2C blocks, the chip contains small **programmable pin
+engines**. Each protocol is a short program (2-32 instructions) loaded by a host over
+SPI - so new protocols can be added **after fabrication**.
 
-Tiny Tapeout is an educational project that aims to make it easier and cheaper than ever to get your digital designs manufactured on a real chip.
+- **3 engines** running different protocols at the same time, cycle-exact timing (1 instruction per tick)
+- 16-bit custom ISA: 8 opcodes (`JMP WAIT IN OUT PUSH/PULL MOV SET SYS`), side-set + delay
+- Per-engine fractional clock divider, 4-deep TX/RX FIFOs, autopull/autopush
+- Hardware **CRC unit** (configurable polynomial/width) and cross-engine flags
+- Per-engine **line coder**: NRZ / NRZI / Manchester, bit stuffing and destuffing (USB, HDLC, CAN), line-error resync
+- Debug port: host can single-step, force-execute instructions and read PC/X/Y/OSR/ISR/CRC
+- Host interface: SPI target (mode 0), 32-bit frames; every frame also returns status
 
-To learn more and get started, visit https://tinytapeout.com.
+Full specification: [docs/isa.md](docs/isa.md). Competition write-up: [docs/writeup.md](docs/writeup.md).
 
-## Custom GDS and analog projects
+## Start here
 
-This template is for projects where you draw the layout yourself (e.g. in Magic or KLayout) and submit the GDS and LEF files, with or without analog pins.
+No hardware needed: the examples run on the cycle-accurate model through the same SPI
+frame protocol as the chip.
 
-The template targets the IHP SG13CMOS5L PDK by default. To target IHP SG13G2 instead, change `pdk` in [.github/workflows/gds.yaml](.github/workflows/gds.yaml) to `ihp-sg13g2`.
+```bash
+python3 examples/01_uart_hello.py       # UART TX at 115200
+python3 examples/02_i2c_registers.py    # I2C register write/read
+python3 examples/03_three_protocols.py  # UART + I2C + SPI on 3 engines at once
+python3 examples/04_new_protocol.py     # a new protocol (PWM) written in 7 instructions
+python3 examples/05_logic_analyzer.py   # the chip captures its own UART output and decodes it
+```
 
-If your design uses analog pins, set `analog_pins` in [info.yaml](info.yaml) and uncomment the `ua` port in [src/project.v](src/project.v). Otherwise, keep `analog_pins: 0` and leave the `ua` port commented out.
+Or in a browser: **[▶ open the playground](https://raw.githack.com/hashinisraq/tt-protocol-emulator/main/playground/dist/playground.html)**
+(no install; or open `playground/dist/playground.html` locally, it is one file and works offline).
+Write a program, press Run, see the pins. It runs a JavaScript port of the golden model that is
+checked clock by clock against the Python model (`playground/crosscheck.py`).
 
-Keep the power ports (`VGND`, `VDPWR` and, if you use it, `VAPWR`) inside the `` `ifdef USE_POWER_PINS `` block: the IHP shuttle integrates the Verilog stub without power ports, while your GDS and LEF still need the power pins.
+```python
+from protoemu import ProtoEmu, SimTransport      # real chip: SpiTransport(xfer)
+from drivers import UartTx, I2CController
 
-For specifications and instructions, see the [analog specs page](https://tinytapeout.com/specs/analog/).
+emu = ProtoEmu(SimTransport())
+UartTx(emu, 0, tx="uo0", baud=115200).write(b"Hello")
+i2c = I2CController(emu, 1, sda="uio0", scl="uio1", freq=400000)
+```
 
-## Enable GitHub actions to build the results page
+The [user guide](docs/user_guide.md) covers the demo board (RP2350, MicroPython), the host
+API, the ready-made drivers and how to add a protocol that does not exist yet.
 
-- [Enabling GitHub Pages](https://tinytapeout.com/faq/#my-github-action-is-failing-on-the-pages-part)
+## Supported protocols
 
-## Resources
+| Protocol | Program | Instr. | Verified against |
+|---|---|---|---|
+| UART TX 8N1 | [uart_tx.asm](programs/uart_tx.asm) | 4 | independent decoder (model, RTL lockstep, full chip over SPI) |
+| UART RX 8N1 | [uart_rx.asm](programs/uart_rx.asm) | 10 | waveform generator, incl. framing-error recovery |
+| UART 8E1/8O1 TX + RX | [uart_tx_parity.asm](programs/uart_tx_parity.asm), [uart_rx_parity.asm](programs/uart_rx_parity.asm) | 7 + 15 | decoder and generator incl. parity-error injection (parity from the CRC unit) |
+| UART + RS-485 driver enable | [uart_tx_rs485.asm](programs/uart_tx_rs485.asm) | 12 | DE timing checked against the TX waveform |
+| SPI controller mode 0, streaming | [spi_mode0.asm](programs/spi_mode0.asm) | 2 | loopback (model, lockstep, full chip) |
+| SPI controller modes 0-3 + CS | [spi_mode{0..3}_cs.asm](programs/) | 12 | behavioral SPI target, all four modes |
+| SPI target | [spi_target.asm](programs/spi_target.asm) | 14 | mode-0 controller model |
+| I2C controller | [i2c_controller.asm](programs/i2c_controller.asm) | 23 | behavioral target with clock stretching **and** third-party RTL target (OpenCores `i2cSlave`, local check) |
+| SMBus with hardware PEC | [i2c_controller_pec.asm](programs/i2c_controller_pec.asm) | 32 | SMBus target model: Write Byte with PEC generated by the CRC unit, Read Byte with PEC checked (CRC reads 0) |
+| I2C target (peripheral) | [i2c_target.asm](programs/i2c_target.asm) | 32 | I2C controller model: writes, read with repeated START, NACK of a foreign address; register map in host software, SCL stretched while the host replies |
+| SWD (ARM debug) | [bidir_shift.asm](programs/bidir_shift.asm) | 14 | SW-DP model: line reset, DPIDR read, CTRL/STAT power-up, AP access, parity |
+| MDIO (Ethernet PHY) | [bidir_shift.asm](programs/bidir_shift.asm) | 14 | clause-22 PHY model: read/write, turnaround |
+| JTAG | [jtag.asm](programs/jtag.asm) | 2 | IEEE 1149.1 TAP model (IDCODE read) |
+| 1-Wire | [onewire.asm](programs/onewire.asm) | 27 | DS18B20-style device: reset/presence, READ ROM, Dallas CRC-8 checked by the CRC unit |
+| PS/2 (device to host) | [ps2_rx.asm](programs/ps2_rx.asm) | 11 | keyboard waveform incl. parity-error injection (parity from the CRC unit) |
+| NEC infrared TX | [ir_tx.asm](programs/ir_tx.asm) | 9 | 38 kHz carrier into an IR-receiver model, decoded by the capture program |
+| Pulse capture / NEC RX | [pulse_capture.asm](programs/pulse_capture.asm) | 13 | NEC frame decode from captured mark/space lengths |
+| Manchester TX + RX | [manchester_tx.asm](programs/manchester_tx.asm), [manchester_rx.asm](programs/manchester_rx.asm) | 6 + 6 | loopback plus an independent waveform decoder |
+| WS2812 / NeoPixel | [ws2812.asm](programs/ws2812.asm) | 4 | pulse-width decoder (800 kHz, fractional divider) |
+| USB low speed TX (1.5 Mbit/s) | [usb_ls_tx.asm](programs/usb_ls_tx.asm) | 24 | independent receiver: NRZI decode, bit destuffing, EOP length, CRC16 (DATA0 + ACK packets) |
+| CAN 2.0 TX (500 kbit/s) | [can_tx.asm](programs/can_tx.asm) | 24 | CAN node model: ACK, missing ACK, arbitration lost to a lower ID (bit monitoring) |
+| CAN bus monitor | [can_rx.asm](programs/can_rx.asm) | 12 | resynchronising sampler, frames decoded and CRC-15 checked from the sampled stream |
+| USB low speed TX, hardware line coder | [usb_ls_tx_lc.asm](programs/usb_ls_tx_lc.asm) | 14 | same independent receiver; NRZI and stuffing in the line coder |
+| USB low speed RX | [usb_ls_rx.asm](programs/usb_ls_rx.asm) | 7 | packets from the TX program looped back (SYNC to CRC, end of packet) |
+| HDLC / SDLC TX + RX | [hdlc_tx.asm](programs/hdlc_tx.asm), [hdlc_rx.asm](programs/hdlc_rx.asm) | 21 + 7 | independent decoder (flags, zero deletion, FCS-16) and loopback, frames containing 0x7E and 1-runs |
+| CAN monitor, hardware destuffing | [can_rx_lc.asm](programs/can_rx_lc.asm) | 7 | CAN TX program plus node model; destuffed frame parsed and CRC-15 checked |
+| Manchester TX at up to f_clk / 2 | [manchester_tx_lc.asm](programs/manchester_tx_lc.asm) | 1 | independent waveform decoder |
+| DMX512-A (stage lighting) | [dmx512_tx.asm](programs/dmx512_tx.asm) | 17 | independent decoder (BREAK, MAB, 8N2 slots) and sigrok `dmx512` |
+| LIN 2.x master (automotive) | [lin_master.asm](programs/lin_master.asm) | 14 | decoder; sigrok `lin`: break, sync, protected ID parity, data, enhanced checksum |
+| MIDI | [uart_tx.asm](programs/uart_tx.asm) at 31,250 baud | 4 | **no new program**; sigrok `midi`: note on / note off |
+| Modbus RTU | [modbus_rtu_tx.asm](programs/modbus_rtu_tx.asm) | 24 | **CRC-16 computed and appended by the engine**; spec example CRC; sigrok `modbus`: CRC correct |
+| Wiegand 26 (access control) | [wiegand_tx.asm](programs/wiegand_tx.asm) | 12 | decoder incl. both parity bits; sigrok `wiegand` |
+| DALI forward frame (lighting) | [dali_tx.asm](programs/dali_tx.asm) | 8 | bi-phase by the line coder; decoder; sigrok `dali` |
+| I2S stereo 16-bit (audio) | [i2s_tx.asm](programs/i2s_tx.asm) | 9 | decoder; sigrok `i2s` left / right samples |
+| Quadrature encoder | [quadrature.asm](programs/quadrature.asm) | 11 | encoder model forwards / backwards, host count |
+| PWM / servo / pulse generator | [pwm.asm](programs/pwm.asm) | 8 | exact high / low times; sigrok `pwm` duty cycle |
+| DShot600 (drone ESC) | [dshot.asm](programs/dshot.asm) | 9 | pulse classifier and DShot CRC |
+| Microwire (93C46 EEPROM) | [microwire.asm](programs/microwire.asm) | 12 | 93C46 model: EWEN, WRITE, READ; sigrok `microwire` + `eeprom93xx` |
+| RC-5 infrared | [ir_tx.asm](programs/ir_tx.asm) + [pulse_capture.asm](programs/pulse_capture.asm) | 9 + 13 | **no new program** (the NEC programs, other host data); sigrok `ir_rc5` |
+| CRC-8/16 streaming | [crc_stream.asm](programs/crc_stream.asm) | 4 | CRC-8/SMBUS check value |
+| Logic analyzer (1-16 channels, edge trigger) | [logic_analyzer.asm](programs/logic_analyzer.asm) | 3 | captures a UART frame from another engine with no wire (uo is fed back), decoded on the host |
 
-- [FAQ](https://tinytapeout.com/faq/)
-- [Digital design lessons](https://tinytapeout.com/digital_design/)
-- [Learn how semiconductors work](https://tinytapeout.com/siliwiz/)
-- [Join the community](https://tinytapeout.com/discord)
+Flexibility highlights:
 
-## What next?
+- **One program, several protocols**: SWD and MDIO both run `bidir_shift.asm`; MIDI is the UART
+  program at 31,250 baud; RC-5 runs on the NEC infrared programs. The host builds the frames.
+- **Hardware reused for jobs it was not designed for**: the CRC unit in 1-bit mode is a
+  running XOR, which checks PS/2 and UART parity and generates UART parity bits.
+- JTAG, SWD, MDIO, 1-Wire, PS/2, IR, Manchester, USB, HDLC and CAN all run on hardware with no
+  protocol-specific logic. The line coder is generic too: one mode table (NRZ / NRZI /
+  Manchester) plus a stuffing rule (after N ones, or after N equal bits) covers USB, HDLC and
+  CAN, and a stuff error doubles as flag / end-of-packet detection.
+- **Split between engine and host**: the engine does the hard real-time part (bit timing,
+  NRZI and bit stuffing, arbitration and the ACK check for CAN, clock stretching for the I2C
+  target); the host does the parts that are not time critical (USB CRC16, HDLC FCS, the I2C
+  target register map). Limits are listed in [docs/isa.md §10.10-10.11](docs/isa.md).
+- **Protocols nobody chose**: a [pre-registered flexibility trial](docs/flexibility_trial.md)
+  draws 3 protocols from a published list of 20 with a public random beacon after the design
+  freeze, and reports every result, failures included.
 
-- [Submit your design to the next shuttle](https://app.tinytapeout.com/).
-- Edit [this README](README.md) and explain your design, how it works, and how to test it.
-- Share your project on your social network of choice:
-  - LinkedIn [#tinytapeout](https://www.linkedin.com/search/results/content/?keywords=%23tinytapeout) [@TinyTapeout](https://www.linkedin.com/company/100708654/)
-  - Mastodon [#tinytapeout](https://chaos.social/tags/tinytapeout) [@matthewvenn](https://chaos.social/@matthewvenn)
-  - X (formerly Twitter) [#tinytapeout](https://twitter.com/hashtag/tinytapeout) [@tinytapeout](https://twitter.com/tinytapeout)
-  - Bluesky [@tinytapeout.com](https://bsky.app/profile/tinytapeout.com)
+## Pinout
+
+| Pin | Function |
+|---|---|
+| `ui[0]` / `ui[1]` / `ui[2]` | host SPI SCK / CS_N / MOSI |
+| `uo[7]` | host SPI MISO |
+| `ui[7:3]` | engine pins 0–4 (inputs) |
+| `uo[6:0]` | engine pins 5–11 (outputs) |
+| `uio[7:0]` | engine pins 12–19 (bidirectional, open-drain capable) |
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `src/` | RTL: `project.v` (top), `pe_host_spi.v`, `pe_core.v`, `pe_engine.v` |
+| `programs/` | protocol programs (assembly) |
+| `model/` | `asm.py` assembler, `sim.py` cycle-accurate golden model, `protocols.py` reference devices, model tests |
+| `verif/` | lockstep RTL-vs-model testbench (cocotb), `formal/` proofs, `coverage/`, `mutation/`, `sigrok/`, `i2c_rtl/` harness for a local third-party RTL check, `golden/` program manifest, `baseline/` regression baseline |
+| `test/` | Tiny Tapeout full-chip tests over SPI (also run as gate-level tests) |
+| `host/` | host driver `protoemu.py` (simulator or real SPI), protocol drivers `drivers.py`, MicroPython program export, driver tests |
+| `examples/` | runnable examples (UART, I2C, three protocols at once, a new protocol, logic analyzer) |
+| `playground/` | browser playground: `emu.js` (JavaScript port of assembler and model), `index.html`, cross-check against the Python model |
+| `docs/` | `writeup.md` competition write-up, `isa.md` specification, `verification.md`, `user_guide.md`, `flexibility_trial.md`, `info.md` datasheet page, `ppa_plan.md` area/timing plan and measured deltas |
+
+## Verification
+
+Full write-up: [docs/verification.md](docs/verification.md).
+
+| Layer | Result |
+|---|---|
+| Golden model (`model/sim.py`) vs independent reference devices (`model/protocols.py`) | 46 protocol and feature tests, 13 global-register tests, golden program manifest (44 programs, 540 words) |
+| RTL lockstep: pins, flags, ERR, host reads and every engine register compared **every clock** | 30 directed tests, 0 mismatches |
+| Constrained random lockstep (random programs, configs, pins, host traffic, line coder) | 100 seeds x 4,000 cycles, plus 8 seeds x 3,000 cycles with global-register traffic, invalid commands and SPI aborts; 0 mismatches |
+| Full chip over the SPI host port, RTL and **gate level** | 5 tests incl. 3 protocols on 3 engines at once and the global registers |
+| **Formal proofs** (Yosys + Z3, k-induction, unbounded): host port frame decode and abort, FIFO order and limits, line-coder stuffing, pin ownership, flags, ERR / BAD_CMD / global register reads | 3 of 3 proved |
+| **Code coverage** (Verilator, whole lockstep suite) | line 99-100 %, branch 97-100 %, toggle 93-96 % (uncovered: BAD_CMD for EXEC/STEP to a running engine, tested at the SPI level; ERR bits reserved for later features) |
+| **Mutation testing**: one bug inserted at a time, do the tests notice? | 180 of 194 valid mutants killed (92.8 %); all 14 survivors checked by hand: no visible effect |
+| **Independent decoding** with sigrok (shares no code with this project) | 23 of 25 cases, 2 decoder limits |
+| Third-party RTL: I2C program vs OpenCores `i2cSlave` over host SPI | passes (local check, source not redistributed) |
+| Host driver (`host/`) on the model behind the SPI frame protocol | 8 tests incl. all examples |
+| Browser playground model (`playground/emu.js`) vs Python model: random programs and configs, plus every host command (global registers, invalid commands, W1C, each error) through the same cycle function | 406 scenarios (300 random, 100 random host-command, 6 directed), 333,764 clocks, 0 mismatches |
+| Verilator `-Wall` lint | clean |
+
+## How to run
+
+Requires Python 3.9+, Icarus Verilog and cocotb (Linux or WSL).
+
+```bash
+# golden model + assembler self-tests
+cd model && python3 test_model.py
+
+# RTL vs model lockstep (all tests, or a longer random run)
+cd verif && make
+make TESTCASE=test_random_lockstep SEEDS=100 CYCLES=4000
+
+# full chip over host SPI
+cd test && make
+
+# I2C program vs third-party RTL target (needs verif/third_party/i2cSlave, not in the repo)
+cd verif/i2c_rtl && make
+
+# host driver tests and examples
+python3 host/test_host.py
+python3 examples/03_three_protocols.py
+
+# browser playground: rebuild the single-file page, cross-check JS vs Python model (needs node)
+python3 playground/presets.py
+python3 playground/crosscheck.py 300
+
+# formal proofs, coverage, mutation testing, sigrok decoding (see docs/verification.md)
+verif/formal/run_formal.sh               # needs yosys, yosys-smtbmc, z3
+verif/coverage/run_coverage.sh           # needs verilator
+python3 verif/mutation/mutate.py -j 2    # long
+python3 verif/sigrok/run_sigrok.py       # needs sigrok-cli
+
+# regression baseline: golden manifest of all assembled programs, then the whole local suite
+python3 -I verif/golden/check_golden.py  # 44 programs, 540 words, see verif/baseline/BASELINE.md
+bash verif/baseline/run_baseline.sh      # RUN_COVERAGE=1 RUN_SIGROK=1 for the slow parts
+
+# assemble a program
+python3 model/asm.py programs/uart_tx.asm
+```
+
+## Implementation results
+
+Latest Tiny Tapeout / LibreLane run (3 engines, commit `d176db7`, CI run 48365034930,
+LibreLane 3.1.0rc1): `gds`, `precheck` and gate-level tests (5/5) pass; Magic DRC, LVS and
+antenna checks pass. Comparison with the baseline: [docs/ppa_plan.md](docs/ppa_plan.md),
+per-net detail in [docs/routed/step1_vs_baseline.md](docs/routed/step1_vs_baseline.md).
+
+| Item | Value |
+|---|---|
+| Process / area | IHP SG13CMOS5L, 8x4 tiles (about 1.0 mm²) |
+| Engines | 3 (4 exceeded 8x4 placement density, see [docs/isa.md §11](docs/isa.md)) |
+| Utilisation | 48.4 % (42,721 cells without fill, 3,168 flip-flops, wire length 2.35 m) |
+| Clock (sign-off) | 30 MHz, all corners (CLOCK_PERIOD 33.333 ns), 0 setup and 0 hold violations in all corners |
+| Setup slack at 30 MHz | fast +21.9 ns, typical +19.3 ns, slow +14.4 ns (worst of all paths, post-route STA) |
+| Hold slack | fast +0.10 ns, typical +0.30 ns, slow +0.63 ns |
+| Fmax estimate (LibreLane) | fast 129.8 MHz, typical 84.1 MHz, slow 52.8 MHz |
+
+![Layout](docs/layout.jpg)
+
+## Credits
+
+- Built with the [Tiny Tapeout](https://tinytapeout.com) IHP Verilog template and LibreLane flow.
+- OpenCores I2C slave by Steve Fielding (LGPL-2.1) was used locally as an independent test
+  device; it is not included in this repository.
+- Architecture inspired by RP2040 PIO and TI PRU (see the competition brief).
+
+Author: Hashin Israq - Apache-2.0.

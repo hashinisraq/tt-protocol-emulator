@@ -1,5 +1,9 @@
 name: gds
 
+# Toolchain pinned for like-for-like PPA comparisons (docs/ppa_plan.md): tt-gds-action commit
+# 715292c32fb10dbb8efe8e4378e66828e6977c05 (LibreLane 3.1.0rc1, IHP PDK e73adb40) and
+# tt-support-tools 86656d938f82c9a21c704294be885e0d21d8b136, both as used by CI run 48365034930.
+
 on:
   push:
   workflow_dispatch:
@@ -13,32 +17,38 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Read top module name
-        id: top_module
-        run: |
-          echo TOP_MODULE=`yq '.project.top_module' info.yaml` | tee $GITHUB_OUTPUT
-
-      - name: Create and publish the GDS artifact
-        uses: TinyTapeout/tt-gds-action/custom_gds@ttihp27a
+      - name: Build GDS
+        uses: TinyTapeout/tt-gds-action@715292c32fb10dbb8efe8e4378e66828e6977c05  # ttihp27a as used by the approved Step 1 run (pinned)
         with:
-          top_module: ${{ steps.top_module.outputs.TOP_MODULE }}
-          gds_path: gds/${{ steps.top_module.outputs.TOP_MODULE }}.gds
-          lef_path: lef/${{ steps.top_module.outputs.TOP_MODULE }}.lef
-          verilog_path: src/project.v
           pdk: ihp-sg13cmos5l # or ihp-sg13g2
+          tools-ref: 86656d938f82c9a21c704294be885e0d21d8b136  # tt-support-tools of the approved Step 1 run (pinned)
 
   precheck:
     needs: gds
     runs-on: ubuntu-26.04
     steps:
       - name: Run Tiny Tapeout Precheck
-        uses: TinyTapeout/tt-gds-action/precheck@ttihp27a
+        uses: TinyTapeout/tt-gds-action/precheck@715292c32fb10dbb8efe8e4378e66828e6977c05  # ttihp27a as used by the approved Step 1 run (pinned)
+        with:
+          tools-ref: 86656d938f82c9a21c704294be885e0d21d8b136  # tt-support-tools of the approved Step 1 run (pinned)
+
+  gl_test:
+    needs: gds
+    runs-on: ubuntu-26.04
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: GL test
+        uses: TinyTapeout/tt-gds-action/gl_test@715292c32fb10dbb8efe8e4378e66828e6977c05  # ttihp27a as used by the approved Step 1 run (pinned)
 
   viewer:
     needs: gds
     runs-on: ubuntu-26.04
     permissions:
-      pages: write      # to deploy to Pages
-      id-token: write   # to verify the deployment originates from an appropriate source
+      pages: write # to deploy to Pages
+      id-token: write # to verify the deployment originates from an appropriate source
     steps:
-      - uses: TinyTapeout/tt-gds-action/viewer@ttihp27a
+      - uses: TinyTapeout/tt-gds-action/viewer@715292c32fb10dbb8efe8e4378e66828e6977c05  # ttihp27a as used by the approved Step 1 run (pinned)

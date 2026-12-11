@@ -14,4 +14,7 @@ jobs:
           submodules: recursive
 
       - name: Build docs
-        uses: TinyTapeout/tt-gds-action/docs@ttihp27a
+        uses: TinyTapeout/tt-gds-action/docs@715292c32fb10dbb8efe8e4378e66828e6977c05  # ttihp27a as used by the approved Step 1 run (pinned)
+        with:
+          pdk: ihp-sg13cmos5l # or ihp-sg13g2, the same as in gds.yaml
+          tools-ref: 86656d938f82c9a21c704294be885e0d21d8b136  # tt-support-tools pinned, same as gds.yaml
