@@ -17,6 +17,7 @@
   reg [31:0] s_out;       // MISO word captured at CS fall
   reg [5:0]  s_f;         // falling edges since CS fall
   reg [15:0] s_rd;        // read data of the last transaction (h_rdata while h_valid)
+  reg        s_seen;      // a command was already issued in the current frame
 
   wire rise   = s_sck[1] & ~s_sck[2];
   wire fall   = ~s_sck[1] & s_sck[2];
@@ -28,8 +29,10 @@
     if (!rst_n) begin
       s_sck <= 3'b000; s_cs <= 3'b111; s_mosi <= 2'b00;
       s_word <= 32'h0; s_n <= 6'd0; s_out <= 32'h0; s_f <= 6'd0;
-      s_rd <= 16'h0;
+      s_rd <= 16'h0; s_seen <= 1'b0;
     end else begin
+      if (csfall) s_seen <= 1'b0;          // a pulse in the CS-fall cycle closes the old frame
+      else if (h_valid) s_seen <= 1'b1;
       s_sck <= {s_sck[1:0], spi_sck};
       s_cs <= {s_cs[1:0], spi_cs_n};
       s_mosi <= {s_mosi[0], spi_mosi};
@@ -56,6 +59,10 @@
     // P4: MISO bit k of the frame (after k falling edges) is bit 31-k of the word captured
     //     at CS fall: previous read data, then status
     if (s_f < 6'd32) assert (spi_miso == s_out[6'd31 - s_f]);
+    // F_HV_PULSE is P3. F_HOST_ONE: at most one command per frame (one CS-low period)
+    if (h_valid) assert (!s_seen);
+    // F_H_STABLE: the host bus fields change only together with a command pulse
+    if (!h_valid) assert ({h_cmd, h_eng, h_addr, h_data} == $past({h_cmd, h_eng, h_addr, h_data}));
     // P5: a frame cut by CS after 1..31 bits pulses spi_abort exactly once
     assert (spi_abort == ($past(csrise) && $past(s_n) != 6'd0 && $past(s_n) != 6'd32));
   end
@@ -66,5 +73,6 @@
     assert (bitcnt == s_n && s_n <= 6'd32 && s_f <= 6'd32);
     assert (rx_sr == s_word[30:0]);
     assert (rd_latch == s_rd);
+    assert (s_seen == (s_n == 6'd32 && !h_valid));   // the frame's command was issued earlier
     if (s_f < 6'd32) assert (tx_sr == (s_out[30:0] << s_f));
   end
