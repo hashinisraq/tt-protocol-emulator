@@ -59,9 +59,14 @@
     // P4: MISO bit k of the frame (after k falling edges) is bit 31-k of the word captured
     //     at CS fall: previous read data, then status
     if (s_f < 6'd32) assert (spi_miso == s_out[6'd31 - s_f]);
-    // F_HV_PULSE is P3. F_HOST_ONE: at most one command per frame (one CS-low period)
+    // F_HV_PULSE (frozen): h_valid is never high in two consecutive cycles = P3 above.
+    // F_HOST_ONE (frozen): at most one host transaction per clock cycle. The host bus is one
+    //   h_valid with one h_cmd/h_eng/h_addr/h_data, so this holds by construction; that the
+    //   core has no second source is shown by verif/formal/structural/host_bus_check.py (A1).
+    // F_FRAME_ONE (PROPOSED, additional): at most one command per CS-low frame.
     if (h_valid) assert (!s_seen);
-    // F_H_STABLE: the host bus fields change only together with a command pulse
+    // F_H_STABLE (PROPOSED form; the frozen assertion text is not recovered): the host bus
+    //   fields change only in a cycle with h_valid high.
     if (!h_valid) assert ({h_cmd, h_eng, h_addr, h_data} == $past({h_cmd, h_eng, h_addr, h_data}));
     // P5: a frame cut by CS after 1..31 bits pulses spi_abort exactly once
     assert (spi_abort == ($past(csrise) && $past(s_n) != 6'd0 && $past(s_n) != 6'd32));

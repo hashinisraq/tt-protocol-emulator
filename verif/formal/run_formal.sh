@@ -38,4 +38,20 @@ if [ -f fv_core.v ] && [ "${FV_SKIP_EXEC_ANY_CORE:-0}" != 1 ]; then
 fi
 [ -f fv_core.v ]   && [ "${FV_SKIP_EXEC_ANY_CORE:-0}" != 1 ] && \
                       prove core_exec_any fv_core 2 -DFV_EXEC_ANY $SRC/pe_core.v $SRC/pe_engine.v fv_core.v
+# G3: compatibility with the approved Step 1 core (frozen spec 6.1), unbounded equivalence
+t0=$SECONDS
+if OUT=build bash compat/equiv_compat.sh 4 > $OUT/compat_equiv.log 2>&1; then
+  echo "PASS  compat_equiv (Step 3a core == Step 1 core under the 6.1 constraints, equiv_induct -seq 4, $((SECONDS-t0)) s)"
+else
+  echo "FAIL  compat_equiv (see $OUT/compat_equiv.log)"; fails=$((fails+1))
+fi
+echo "compat_equiv total=$((SECONDS-t0))s" >> $OUT/runtimes.txt
+# G3: structural host-bus check (top-level connectivity, registered boundary, no SPI bypass)
+t0=$SECONDS
+if python3 structural/host_bus_check.py > $OUT/host_bus_check.log 2>&1; then
+  echo "PASS  host_bus_structural (A1 A2 B1, $((SECONDS-t0)) s)"
+else
+  echo "FAIL  host_bus_structural (see $OUT/host_bus_check.log)"; fails=$((fails+1))
+fi
+echo "host_bus_structural total=$((SECONDS-t0))s" >> $OUT/runtimes.txt
 exit $fails

@@ -164,6 +164,25 @@
     if (h_valid && h_cmd == 4'd9 && h_eng < N && fa >= 4'd9) assert (h_rdata == 16'h0);
   end
 
+
+  // F_HOST_EXCL: one host transaction per cycle reaches an engine as at most one kind of
+  // strobe. The CTRL strobes (restart, release) never coincide with WR_TXF, WR_CFG, WR_IMEM,
+  // RD_RXF, EXEC or STEP to the same engine; in particular restart never coincides with a
+  // host TX FIFO push. (The engine proof itself does not assume this exclusivity.)
+  genvar fx;
+  generate
+    for (fx = 0; fx < N; fx = fx + 1) begin : g_fv_excl
+      wire f_sel  = h_valid && h_eng == fx;          // command addressed to engine fx (spec)
+      wire f_ctrl = e_restart[fx] || e_release[fx];
+      wire f_other = f_sel && (h_cmd == WR_TXF || h_cmd == WR_CFG || h_cmd == WR_IMEM ||
+                               h_cmd == RD_RXF || h_cmd == EXEC || h_cmd == STEP);
+      always @* if (!fc_init && rst_n) begin
+        assert (!(f_ctrl && f_other));
+        if (f_ctrl) assert (h_valid && h_cmd == CTRL);
+      end
+    end
+  endgenerate
+
 `ifdef FV_EXEC_ANY
   // Reachability of the illegal case (checked with yosys-smtbmc -c, see run_formal.sh
   // cover_exec_any): EXEC and STEP to an enabled engine, and the BAD_CMD they set.

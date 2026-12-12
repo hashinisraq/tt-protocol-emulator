@@ -1,0 +1,5 @@
+status
+u_core.h_status
+u_core.status_w
+rdata
+u_core.h_rdata
