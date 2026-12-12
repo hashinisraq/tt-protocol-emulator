@@ -4,8 +4,12 @@ name: gds
 # 715292c32fb10dbb8efe8e4378e66828e6977c05 (LibreLane 3.1.0rc1, IHP PDK e73adb40) and
 # tt-support-tools 86656d938f82c9a21c704294be885e0d21d8b136, both as used by CI run 48365034930.
 
+# Triggers: pushes to main, version tags (v*), and manual runs. A manual run (Actions -> gds
+# -> Run workflow) can select any branch, to measure a feature branch before it is merged.
 on:
   push:
+    branches: [main]
+    tags: ['v*']
   workflow_dispatch:
 
 jobs:
@@ -46,6 +50,7 @@ jobs:
 
   viewer:
     needs: gds
+    if: github.ref == 'refs/heads/main'   # publish the GDS viewer for main only, not test branches
     runs-on: ubuntu-26.04
     permissions:
       pages: write # to deploy to Pages
