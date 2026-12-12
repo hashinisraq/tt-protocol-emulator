@@ -74,6 +74,8 @@ Why the raw rate is lower than the baseline's: the changed-lines scope takes eve
 changed line, including generate-loop guards, lint wires and default assignments that a random
 sample of the whole file dilutes.
 
+### Why each survivor has no effect (informal reading; the proofs above are the evidence)
+
 | Mutant | Change | Why it has no visible effect |
 |---|---|---|
 | pe_core.v:62 | `NE = (N < 3)` to `(N <= 3)` | gives 3 for N = 3 and for N = 4 |
