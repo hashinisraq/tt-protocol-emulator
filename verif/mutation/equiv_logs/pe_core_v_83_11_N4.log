@@ -1,0 +1,14 @@
+# mutant pe_core.v:83:11: ' < ' -> ' <= '
+# N = 4
+# command: CHP='-chparam N 4' bash equiv.sh pe_core .eqwork/gold .eqwork/pe_core_v_83_11_N4 pe_core.v pe_engine.v
+-- Running command `read_rtlil .eqwork/pe_core_v_83_11_N4/gold.il; read_rtlil .eqwork/pe_core_v_83_11_N4/gate.il; equiv_make  gold gate eq; hierarchy -top eq; tee -q -o .eqwork/pe_core_v_83_11_N4/outputs.txt select -list o:*; tee -q -o .eqwork/pe_core_v_83_11_N4/outputs_equiv.txt select -list t:$equiv %x:+[Y] o:* %i; equiv_simple -seq 4; equiv_induct -seq 4; equiv_status -assert' --
+Found 10554 unproven $equiv cells (905 groups) in eq:
+Proved 10553 previously unproven $equiv cells.
+Found 1 unproven $equiv cells in module eq:
+Proved 0 previously unproven $equiv cells.
+Found 10554 $equiv cells in eq:
+  Of those cells 10553 are proven and 1 are unproven.
+  Unproven $equiv $auto$equiv_make.cc:297:find_same_wires$15551: \g_eng[3].u_eng.pin_release_gold \g_eng[3].u_eng.pin_release_gate
+Found a total of 1 unproven $equiv cells.
+ERROR: Found 1 unproven $equiv cells in 'equiv_status -assert'.
+# output ports of eq: 9; compared by an $equiv cell: 9; not covered: []

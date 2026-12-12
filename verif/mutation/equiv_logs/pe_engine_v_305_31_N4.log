@@ -1,0 +1,14 @@
+# mutant pe_engine.v:305:31: "3'd0" -> "3'd1"
+# N = 4
+# command: CHP='-chparam N 4' BL=.eqwork/pe_engine_v_305_31_N4/bl.txt bash equiv.sh pe_core .eqwork/gold .eqwork/pe_engine_v_305_31_N4 pe_core.v pe_engine.v
+# blacklist: g_eng[0].u_eng.flag_idx, g_eng[1].u_eng.flag_idx, g_eng[2].u_eng.flag_idx, g_eng[3].u_eng.flag_idx, e_flag_idx
+-- Running command `read_rtlil .eqwork/pe_engine_v_305_31_N4/gold.il; read_rtlil .eqwork/pe_engine_v_305_31_N4/gate.il; equiv_make -blacklist .eqwork/pe_engine_v_305_31_N4/bl.txt gold gate eq; hierarchy -top eq; tee -q -o .eqwork/pe_engine_v_305_31_N4/outputs.txt select -list o:*; tee -q -o .eqwork/pe_engine_v_305_31_N4/outputs_equiv.txt select -list t:$equiv %x:+[Y] o:* %i; equiv_simple -seq 4; equiv_induct -seq 4; equiv_status -assert' --
+Found 10533 unproven $equiv cells (901 groups) in eq:
+Proved 10533 previously unproven $equiv cells.
+No selected unproven $equiv cells found in eq.
+Proved 0 previously unproven $equiv cells.
+Found 10533 $equiv cells in eq:
+  Of those cells 10533 are proven and 0 are unproven.
+  Equivalence successfully proven!
+Time spent: 99% 1x equiv_simple (152 sec), 0% 4x read_rtlil (0 sec), ...
+# output ports of eq: 9; compared by an $equiv cell: 9; not covered: []

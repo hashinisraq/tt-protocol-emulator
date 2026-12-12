@@ -14,17 +14,61 @@ full-chip SPI test.
 | pe_engine.v | 15 | 12 | 3 | 0 |
 | **total** | 160 | 147 (incl. 1 hang, 2 by the SPI test) | 12 | 1 |
 
-Kill rate (valid mutants): 147 / 159 = **92.5 %**, 0.3 points below the 92.8 % target.
+Scores (both reported, threshold unchanged):
 
-Every one of the 12 survivors is **proven equivalent** to the original RTL by a sequential
-equivalence check of the flattened `pe_core` (N = 3, as on silicon):
-`verif/mutation/equiv.sh` (Yosys `equiv_make` / `equiv_simple -seq 4` / `equiv_induct -seq 4`,
-`equiv_status -assert`). For 10 of them the whole design, outputs and every internal net, is
-proven equal. For the two `pe_engine.v:305` defaults, only the mutated engine output and the
-core wire carrying it (`flag_idx` / `flag_val`, used only when `flag_we` is set) are excluded
-from matching; everything else, all outputs included, is proven equal. No test can kill an
-equivalent mutant, so the 12 are not verification gaps. Over the non-equivalent mutants the
-score is 147 / 147.
+- raw: 147 killed / 159 valid = **92.45 %** (target 92.8 %);
+- standard mutation score, proven-equivalent mutants excluded: 147 / 147 = **100 %**.
+
+### Equivalence proofs of the 12 survivors
+
+Method: `verif/mutation/equiv_all.py` (driver) and `verif/mutation/equiv.sh` (one proof).
+Both designs, original and mutant, are flattened at the `pe_core` boundary for the given N.
+That boundary has 9 ports, which are every observable output of the chip core: `uo_pins`,
+`uio_out`, `uio_oe`, `h_rdata`, `h_status`, `err`, `flags`, `pin_conflict`, `dbg_flat`. The
+top level (`project.v`) adds only the SPI port in front of `h_*`, which is not mutated.
+Yosys `equiv_make` pairs every same-named net (ports, all registers, internal nets) with an
+`$equiv` cell; `equiv_simple -seq 4` and `equiv_induct -seq 4` must prove all of them;
+`equiv_status -assert` fails otherwise. Each log records that all 9 ports are compared by
+an `$equiv` cell. Tools: Yosys 0.71 (YoWASP build), Z3 5.5.0. Logs:
+`verif/mutation/equiv_logs/<mutant>_N<n>.log`. Command (from `verif/mutation`):
+`CHP='-chparam N <n>' [BL=<blacklist>] bash equiv.sh pe_core <gold dir> <mutant dir> pe_core.v pe_engine.v`,
+or all at once: `python3 equiv_all.py`.
+
+| Mutant | Change | N = 3 (silicon) | N = 4 | Notes |
+|---|---|---|---|---|
+| pe_core.v:62:20 | `NE = (N < 3) ? N : 3` → `(N <= 3)` | equivalent (8,126 / 8,126) | equivalent (10,557) | same value for N = 3 and N = 4 |
+| pe_core.v:83:11 | release generate `g < 3` → `g <= 3` | equivalent | **not equivalent** (1 unproven: engine 3 `pin_release`) | at N = 4 it maps CTRL[11] to engine 3; killed by lockstep `test_release_only_engines_0_to_2` at N = 4 |
+| pe_core.v:86:30 | `e_release = 0` → `1` (branch `g >= 3`) | equivalent | **not equivalent** (161 unproven) | branch exists only for N = 4; killed by the same N = 4 test |
+| pe_core.v:132:17 | effective-ownership generate `g < N` → `<= N` | equivalent | equivalent | |
+| pe_core.v:172:30 | `glb_rd` decode `&&` → `\|\|` | equivalent | equivalent | `glb_rd` only feeds the lint wire |
+| pe_core.v:172:39 | `glb_rd` decode `==` → `!=` | equivalent | equivalent | same |
+| pe_core.v:207:19 | BAD_CMD loop `x < N` → `<= N` | equivalent | equivalent | |
+| pe_core.v:265:26 | level loop `l < N` → `<= N` | equivalent | equivalent | still bounded by `l < 4` |
+| pe_core.v:317:19 | `_unused` lint wire | equivalent (8,125) | equivalent (10,556) | |
+| pe_engine.v:305:31 | default `flag_idx = 0` → `1` | equivalent* (8,108) | equivalent* (10,533) | *blacklist, see below |
+| pe_engine.v:305:48 | default `flag_val = 0` → `1` | equivalent* (8,120) | equivalent* (10,549) | *blacklist, see below |
+| pe_engine.v:309:16 | default `will_push = 0` → `1` | equivalent (8,126) | equivalent (10,557) | |
+
+Numbers in brackets: `$equiv` cells, all proven.
+
+At N = 3 (the silicon build) all 12 are equivalent. At N = 4 (a simulation-only build), 10
+are equivalent; 83:11 and 86:30 change behavior, and both are killed by the N = 4 lockstep test
+added for this.
+
+**The two blacklisted proofs (`pe_engine.v:305`).** The blacklist removes only the mutated
+net from name matching: the engines' `flag_idx` (or `flag_val`) output and the core wire
+carrying it, `e_flag_idx` (`e_flag_val`). The 9 ports and every register, `flags_q`
+included, stay in the proof and are proven equal. The excluded net is unobservable at the
+`pe_core` boundary:
+
+- its only consumer is `pe_core.v:186`, `if (e_flag_we[f]) flags_d[e_flag_idx[...]] = e_flag_val[f]`;
+- in `pe_engine.v`, every assignment of `flag_we = 1` (lines 372, 571, 572) assigns
+  `flag_idx` and `flag_val` in the same branch, so the mutated default is only visible when
+  `flag_we = 0`, when the consumer ignores it;
+- the engine is instantiated only inside `pe_core`; `flag_idx` / `flag_val` are not chip ports.
+
+These justifications are why the blacklisted net may be excluded. The blacklist alone is not
+the evidence; the proven equality of all ports and registers is.
 
 Why the raw rate is lower than the baseline's: the changed-lines scope takes every site on a
 changed line, including generate-loop guards, lint wires and default assignments that a random
@@ -52,5 +96,3 @@ model test `test_exec_step_while_enabled_executes_and_divider_runs`, lockstep te
 discrepancy in that illegal case (the model froze the clock divider for the cycle, the RTL
 does not); the model was aligned to the RTL and docs/isa.md §9 now states the behavior.
 
-Possible follow-up (not needed for silicon): an N = 4 lockstep random run with CTRL[11]
-would kill pe_core.v:83 and :86.

@@ -1,0 +1,13 @@
+# mutant pe_core.v:207:19: ' < ' -> ' <= '
+# N = 3
+# command: CHP='-chparam N 3' bash equiv.sh pe_core .eqwork/gold .eqwork/pe_core_v_207_19_N3 pe_core.v pe_engine.v
+-- Running command `read_rtlil .eqwork/pe_core_v_207_19_N3/gold.il; read_rtlil .eqwork/pe_core_v_207_19_N3/gate.il; equiv_make  gold gate eq; hierarchy -top eq; tee -q -o .eqwork/pe_core_v_207_19_N3/outputs.txt select -list o:*; tee -q -o .eqwork/pe_core_v_207_19_N3/outputs_equiv.txt select -list t:$equiv %x:+[Y] o:* %i; equiv_simple -seq 4; equiv_induct -seq 4; equiv_status -assert' --
+Found 8126 unproven $equiv cells (700 groups) in eq:
+Proved 8126 previously unproven $equiv cells.
+No selected unproven $equiv cells found in eq.
+Proved 0 previously unproven $equiv cells.
+Found 8126 $equiv cells in eq:
+  Of those cells 8126 are proven and 0 are unproven.
+  Equivalence successfully proven!
+Time spent: 99% 1x equiv_simple (114 sec), 0% 4x read_rtlil (0 sec), ...
+# output ports of eq: 9; compared by an $equiv cell: 9; not covered: []

@@ -67,7 +67,7 @@ def main():
             outs = [x for x in rd("outputs.txt") if x.startswith("eq/")]
             outs_eq = [x for x in rd("outputs_equiv.txt") if x.startswith("eq/")]
             miss = sorted(set(outs) - set(outs_eq))
-            txt = "\n".join(keep) + "\n" + f"# output ports of eq: {len(outs)}; driven by a proven $equiv cell: {len(outs_eq)}; not covered: {miss}\n"
+            txt = "\n".join(keep) + "\n" + f"# output ports of eq: {len(outs)}; compared by an $equiv cell: {len(outs_eq)}; not covered: {miss}\n"
             out = os.path.join(logs, f"{tag}_N{n}.log")
             with open(out, "w") as fh:
                 fh.write(f"# mutant {r['id']}: {r['old']!r} -> {r['new']!r}\n# N = {n}\n")
