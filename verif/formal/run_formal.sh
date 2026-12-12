@@ -7,14 +7,20 @@ cd "$(dirname "$0")"
 SRC=${SRC:-../../src}
 OUT=${OUT:-build}
 mkdir -p $OUT
+: > $OUT/runtimes.txt
 fails=0
 prove () {   # name top depth files...
   local name=$1 top=$2 depth=$3; shift 3
+  local t0=$SECONDS t1
   yosys -q -l $OUT/$name.yosys.log -p "read_verilog -formal -D FORMAL -I. $*; prep -top $top; \
         async2sync; dffunmap; write_smt2 -wires $OUT/$name.smt2" || { echo "$name: yosys FAILED"; fails=$((fails+1)); return; }
-  if yosys-smtbmc -s z3 --presat -t $depth $OUT/$name.smt2 > $OUT/$name.bmc.log 2>&1 && \
-     yosys-smtbmc -s z3 --presat -i -t $depth $OUT/$name.smt2 > $OUT/$name.ind.log 2>&1; then
-    echo "PASS  $name (BMC $depth cycles + k-induction depth $depth: proved for all time)"
+  local ok=0
+  yosys-smtbmc -s z3 --presat -t $depth $OUT/$name.smt2 > $OUT/$name.bmc.log 2>&1 && ok=1
+  t1=$SECONDS
+  [ $ok = 1 ] && { yosys-smtbmc -s z3 --presat -i -t $depth $OUT/$name.smt2 > $OUT/$name.ind.log 2>&1 || ok=0; }
+  echo "$name bmc=$((t1-t0))s induction=$((SECONDS-t1))s" >> $OUT/runtimes.txt
+  if [ $ok = 1 ]; then
+    echo "PASS  $name (BMC $depth cycles + k-induction depth $depth: proved for all time; bmc $((t1-t0)) s, induction $((SECONDS-t1)) s)"
   else
     echo "FAIL  $name (see $OUT/$name.*.log)"; fails=$((fails+1))
   fi
