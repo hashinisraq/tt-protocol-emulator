@@ -24,6 +24,12 @@ prove host_spi fv_host_spi 6 $SRC/pe_host_spi.v fv_host_spi.v
 [ -f fv_core.v ]   && prove core   fv_core   2 $SRC/pe_core.v $SRC/pe_engine.v fv_core.v
 # the same proofs without the host rule "EXEC / STEP only while disabled" (BAD_CMD case)
 [ -f fv_engine.v ] && prove engine_exec_any fv_engine ${ENGINE_DEPTH:-3} -DFV_EXEC_ANY $SRC/pe_engine.v fv_engine.v
+# cover: the illegal case is reachable in that harness (EXEC / STEP to enabled engines, BAD_CMD)
+if [ -f fv_core.v ] && [ "${FV_SKIP_EXEC_ANY_CORE:-0}" != 1 ]; then
+  yosys -q -p "read_verilog -formal -D FORMAL -I. -DFV_EXEC_ANY $SRC/pe_core.v $SRC/pe_engine.v fv_core.v; prep -top fv_core; async2sync; dffunmap; write_smt2 -wires $OUT/cover_exec_any.smt2" > $OUT/cover_exec_any.yosys.log 2>&1 \
+    && yosys-smtbmc -s z3 --presat -c -t 6 $OUT/cover_exec_any.smt2 > $OUT/cover_exec_any.log 2>&1 \
+    && echo "PASS  cover_exec_any (all covers reached within 6 cycles)" || { echo "FAIL  cover_exec_any (see $OUT/cover_exec_any.log)"; fails=$((fails+1)); }
+fi
 [ -f fv_core.v ]   && [ "${FV_SKIP_EXEC_ANY_CORE:-0}" != 1 ] && \
                       prove core_exec_any fv_core 2 -DFV_EXEC_ANY $SRC/pe_core.v $SRC/pe_engine.v fv_core.v
 exit $fails

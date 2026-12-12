@@ -163,3 +163,13 @@
       assert (h_rdata == {8'h0, e_oe_own[20*h_eng[1:0] + 12 +: 8]});
     if (h_valid && h_cmd == 4'd9 && h_eng < N && fa >= 4'd9) assert (h_rdata == 16'h0);
   end
+
+`ifdef FV_EXEC_ANY
+  // Reachability of the illegal case (checked with yosys-smtbmc -c, see run_formal.sh
+  // cover_exec_any): EXEC and STEP to an enabled engine, and the BAD_CMD they set.
+  always @(posedge clk) if (fc_ok) begin
+    cover (h_valid && h_cmd == 4'd7 && h_eng == 4'd1 && en[1]);
+    cover (h_valid && h_cmd == 4'd8 && h_eng == 4'd2 && en[2]);
+    cover ($past(fc_ok) && $past(h_valid && h_cmd == 4'd7 && en[0]) && err_q[7]);
+  end
+`endif
