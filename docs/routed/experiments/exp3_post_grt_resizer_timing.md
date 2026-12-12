@@ -1,6 +1,15 @@
 # Experiment 3: RUN_POST_GRT_RESIZER_TIMING true with GRT hold margin 0.10 (deb9aa6, run 48950982875) vs Step 3a (da51205, run 48817588543)
 
-Status: VALID. Config-only, branch exp-post-grt-timing, not merged.
+Status: VALID; structural hold improvement; PREFERRED CANDIDATE for the M5 final physical configuration
+(decided Dec 12). Config-only, branch exp-post-grt-timing, not merged. The Step 3a reference (run 48817588543) and
+the main configuration are unchanged.
+
+Trade-offs, kept explicit: setup slack -0.09 / -0.26 / -0.09 ns (fast / typ / slow), max slew violations 512 -> 531,
+max fanout violations 57 -> 75. Not an unconditional physical improvement.
+
+The +0.1024 ns fast-corner hold slack is the result achieved in this run. It is not a guaranteed 0.10 ns final hold
+margin. In M5 the configuration is rerun on the integrated design (IRQ, timestamp) and compared with the default
+configuration, including whether the higher slew / fanout counts cause sign-off problems.
 
 ## Evidence that the step ran and used the margin
 
