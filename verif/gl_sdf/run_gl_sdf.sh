@@ -9,9 +9,14 @@
 # sparse from IHP-Open-PDK at the pinned commit). Corners run in parallel.
 set -u
 cd "$(dirname "$0")"
+[ $# -ge 2 ] || { echo "usage: $0 <final.nl.v> <stapostpnr_dir> [out_dir]"; exit 2; }
 NL=$(readlink -f "$1"); STA=$(readlink -f "$2"); OUT=$(readlink -f "${3:-out}")
 PDK_COMMIT=e73adb4045731ddec21634146d536380057f6a26
 CORNERS="nom_fast_1p32V_m40C nom_typ_1p20V_25C nom_slow_1p08V_125C"
+[ -f "$NL" ] || { echo "netlist not found: $1"; exit 2; }
+for c in $CORNERS; do
+  ls "$STA/$c"/*.sdf > /dev/null 2>&1 || { echo "no SDF for corner $c under: $2"; exit 2; }
+done
 mkdir -p "$OUT"
 PDK=pdk/IHP-Open-PDK
 if [ ! -d $PDK ]; then
