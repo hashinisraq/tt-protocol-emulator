@@ -272,7 +272,10 @@ async def test_global_regs_via_spi(dut):
     await h.frame(WR_GLB, 0, G_FLAGS_CLR, 0x0A)
     assert await h.read(RD_GLB, 0, G_FLAGS_CLR) == 0x50
     assert await h.read(RD_GLB, 0, G_ERR) == 0
-    # EXEC to an enabled engine is illegal: BAD_CMD (only checkable here, outside the model)
+    # EXEC to an enabled engine is illegal: BAD_CMD (only checkable here, outside the model).
+    # IMEM has no reset: write word 0 (wrap 0..0 after reset) so the test does not depend on
+    # what an earlier test left in engine 0 (X at gate level when this test runs first).
+    await h.frame(WR_IMEM, 0, 0, 0xA042)              # nop
     await h.frame(CTRL, 0, 0, 0b001)
     await h.frame(EXEC, 0, 0, 0xA042)                 # nop
     assert await h.read(RD_GLB, 0, G_ERR) == 1 << 7
