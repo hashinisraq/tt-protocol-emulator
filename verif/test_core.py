@@ -6,6 +6,8 @@ engine PC, X, Y, OSR, ISR, shift counts, delay, CRC, FIFO levels.
 Run:  cd verif && make
       make TESTCASE=test_random_lockstep SEEDS=50
 """
+import collections
+import json
 import os
 import random
 import sys
@@ -37,7 +39,7 @@ from sim import (Chip, CFG_FIELDS, N_CFG_REGS, WR_IMEM, WR_CFG, WR_TXF,  # noqa:
                  RD_RXF, RD_STATUS, CTRL, EXEC, STEP, RD_DBG, WR_GLB, RD_GLB,
                  G_TS, G_TS_DIV, G_FLAGS_SET, G_FLAGS_CLR, G_ERR, G_PIN_CONFLICT, G_IRQ,
                  G_IRQ_CFG, G_TX_LEVEL, G_RX_LEVEL, ERR_TXF_OVF, ERR_SPI_ABORT, ERR_RXF_UDF,
-                 ERR_BAD_CMD, ERR_PUSH_DROP)
+                 ERR_BAD_CMD, ERR_PUSH_DROP, ERR_PIN_DENIED)
 
 N = int(os.environ.get("N", "4"))    # engines in pe_core (silicon: 3)
 PROG_DIR = os.path.join(HERE, "..", "programs")
@@ -1368,6 +1370,114 @@ async def test_pin_scenarios(dut):
     dut._log.info(f"pin scenarios: {len(names)} replayed, 0 mismatches")
 
 
+class PinCov:
+    """Functional cross coverage for pin ownership (G7), sampled from the model every cycle
+    (the model is compared with the RTL every cycle, so bins hit in the model are hit in the RTL).
+    Each bin counts cycles in which the named combination occurred."""
+
+    def __init__(self):
+        self.bins = collections.Counter()
+
+    def hook(self, model):
+        self.drv = set()
+        orig = model.drive
+
+        def drive(e, *a, **k):
+            self.drv.add(e)
+            return orig(e, *a, **k)
+        model.drive = drive
+
+    def pre(self, m, op):
+        self.drv = set()
+        self.op = op
+        self.own = [m.raw_own(e) | m.raw_own(e, True) for e in range(m.n)]
+        self.conf = m.conflicts()
+        self.allow = [x.regs[11] & 0x7FFF for x in m.eng]
+        self.err = m.err
+        self.pc = m.pin_conflict
+
+    def post(self, m):
+        b, op = self.bins, self.op
+        nconf = m.conflicts()
+        for k in range(15):
+            if self.conf >> k & 1:
+                b[f"conflict.pin{5 + k}"] += 1
+        for e in range(min(m.n, 3)):
+            if (m.err & ~self.err) >> (ERR_PIN_DENIED + e) & 1:
+                b[f"denied.eng{e}"] += 1
+        if op is None:
+            return
+        cmd, eng, addr, data = op
+        if cmd == CTRL:
+            for e in range(min(m.n, 3)):
+                rel, rst = data >> (8 + e) & 1, data >> (4 + e) & 1
+                if not rel:
+                    continue
+                own = "owned" if self.own[e] else "unowned"
+                b[f"release.eng{e}.{own}.restart{rst}"] += 1
+                if e in self.drv:
+                    b[f"release.eng{e}.same_cycle_drive"] += 1
+                if (m.err & ~self.err) >> (ERR_PIN_DENIED + e) & 1:
+                    b[f"release.eng{e}.with_pin_denied"] += 1
+        elif cmd == WR_CFG and addr == 11:
+            old, new = self.allow[eng], data & 0x7FFF
+            b["allow.write"] += 1
+            if old & ~new & self.own[eng]:
+                b["allow.revokes_owned_pin"] += 1
+            if ~old & new & self.own[eng]:
+                b["allow.grants_owned_pin"] += 1
+            if nconf & ~self.conf:
+                b["allow.creates_conflict"] += 1
+            if self.conf & ~nconf:
+                b["allow.removes_conflict"] += 1
+        elif cmd == WR_GLB and addr == G_PIN_CONFLICT:
+            clr = data & 0x7FFF
+            b["conflict_w1c"] += 1
+            if clr & self.pc:
+                b["conflict_w1c.clears_set_bit"] += 1
+            if clr & self.conf:
+                b["conflict_w1c.vs_present_conflict"] += 1        # event wins: bit stays set
+                assert m.pin_conflict & clr & self.conf == clr & self.conf
+            if clr & self.pc & ~self.conf:
+                b["conflict_w1c.clears_stale_bit"] += 1
+        elif cmd == WR_GLB and addr == G_ERR:
+            b["err_w1c"] += 1
+            dn = (data >> ERR_PIN_DENIED) & 7
+            if dn & (m.err >> ERR_PIN_DENIED) & 7:
+                b["err_w1c.pin_denied_same_cycle_event"] += 1     # event wins over the clear
+            if dn & (self.err >> ERR_PIN_DENIED) & ~(m.err >> ERR_PIN_DENIED) & 7:
+                b["err_w1c.pin_denied_cleared"] += 1
+        elif cmd == EXEC and eng < 3 and (m.err & ~self.err) >> (ERR_PIN_DENIED + eng) & 1:
+            b["exec_drive.pin_denied"] += 1
+
+    def required(self, n):
+        """Bins every run must hit. release.engX.with_pin_denied is rare in random stimulus
+        (a few hits per run, not on every engine), so one hit on any engine is required; the
+        per-engine case is directed in model/test_pin_ownership.py test_denied_on_release_cycle."""
+        req = [f"conflict.pin{p}" for p in range(5, 20)]
+        req += ["allow.write", "allow.revokes_owned_pin", "allow.grants_owned_pin",
+                "allow.creates_conflict", "allow.removes_conflict", "conflict_w1c",
+                "conflict_w1c.clears_set_bit", "conflict_w1c.clears_stale_bit",
+                "conflict_w1c.vs_present_conflict", "err_w1c", "err_w1c.pin_denied_cleared",
+                "err_w1c.pin_denied_same_cycle_event", "exec_drive.pin_denied"]
+        for e in range(min(n, 3)):
+            req += [f"denied.eng{e}", f"release.eng{e}.same_cycle_drive"]
+            req += [f"release.eng{e}.{o}.restart{r}" for o in ("owned", "unowned") for r in (0, 1)]
+        return req
+
+    def report(self, log, n, path=None):
+        for k in sorted(self.bins):
+            log.info(f"  cov {k:45s} {self.bins[k]}")
+        if path:
+            with open(path, "w") as f:
+                json.dump(dict(sorted(self.bins.items())), f, indent=1)
+        miss = [k for k in self.required(n) if not self.bins[k]]
+        if not any(self.bins[f"release.eng{e}.with_pin_denied"] for e in range(min(n, 3))):
+            miss.append("release.eng*.with_pin_denied")
+        assert not miss, f"cross coverage holes: {miss}"
+        log.info(f"cross coverage: {len(self.required(n)) + 1} required bins hit")
+
+
 @cocotb.test()
 async def test_random_pins(dut):
     """Constrained random aimed at pin ownership: random programs on all engines with random
@@ -1376,9 +1486,11 @@ async def test_random_pins(dut):
     seeds = int(os.environ.get("PSEEDS", "8"))
     cycles = int(os.environ.get("CYCLES", "3000"))
     ls = Lockstep(dut)
+    cov = PinCov()
     for seed in range(seeds):
         rng = random.Random(3000 + seed)
         await ls.reset()
+        cov.hook(ls.model)
         for e in range(N):
             for i in range(32):
                 await ls.cycle((WR_IMEM, e, i, rand_word(rng, seed % 2 == 1)))
@@ -1418,11 +1530,14 @@ async def test_random_pins(dut):
                 op = (EXEC, e, 0, rand_word(rng, False))
             elif r < 0.42:
                 op = (WR_CFG, e, rng.choice([2, 3, 4]), rng.getrandbits(16))   # pin bases
+            cov.pre(ls.model, op)
             await ls.cycle(op, pins_lo, uio)
+            cov.post(ls.model)
         m = ls.model
         dut._log.info(f"pin seed {seed}: {cycles} cycles ok, PIN_CONFLICT={m.pin_conflict:#06x} "
                       f"ERR={m.err_value():#06x}")
     dut._log.info(f"random pins: {seeds} seeds, {ls.ncycles} cycles total, 0 mismatches")
+    cov.report(dut._log, N, os.environ.get("PIN_COV_JSON", f"pin_cov_n{N}.json"))
 
 
 @cocotb.test()
