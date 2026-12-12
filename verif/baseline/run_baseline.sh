@@ -38,6 +38,7 @@ step lockstep_n3       bash -c "cd verif && rm -rf sim_build && make N=3 && resu
 step lockstep_n4       bash -c "cd verif && rm -rf sim_build && make N=4 && results results.xml"
 step random_n3_100x4000 bash -c "cd verif && rm -rf sim_build && make N=3 TESTCASE=test_random_lockstep SEEDS=100 CYCLES=4000 && results results.xml"
 step tt_top_spi        bash -c "cd test && make clean && make && python3 -m cocotb_tools.check_results results.xml"
+step spi_timing        bash -c "cd test && make clean && make COCOTB_TEST_MODULES=test_spi_timing FST= && python3 -m cocotb_tools.check_results results.xml"
 step host_driver       python3 host/test_host.py
 for e in examples/0*.py; do step "example_$(basename "$e" .py)" python3 "$e"; done
 step playground_xcheck python3 playground/crosscheck.py 300

@@ -19,3 +19,4 @@ verif/i2c_rtl/results.xml
 verif/pin_cov_n*.json
 verif/formal/build*/
 verif/formal/compat/build/
+test/spi_grid.txt
