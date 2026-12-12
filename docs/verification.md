@@ -53,6 +53,15 @@ and each engine's PC, X, Y, OSR, ISR, shift counters, delay, FIFO levels and CRC
 - `test/test.py`: the whole chip through the SPI host port (readback, UART, SPI loopback,
   three protocols on three engines at once). The Tiny Tapeout `gl_test` job runs the same
   tests on the post-layout netlist.
+- `verif/gl_sdf/`: the same tests on the routed netlist with post-route SDF delays at the
+  three sign-off corners (fast, typ, slow) and a glitch monitor on all 24 output bits (no
+  pulse narrower than one clock; self-tested with an injected 1 ns pulse). Pin-handover tests
+  pass at all corners with 0 glitches. Provenance, method and the Icarus-related input
+  transformations: [g4_sdf_glitch.md](g4_sdf_glitch.md).
+- `test/test_spi_timing.py`: SPI host-port timing at the derived bounds (SCK high 3T, low 4T,
+  CS setup 6T, hold 3T, high 4T), random clock phase and jitter, plus below-bound
+  sensitivity. The on-die share of T_IO from post-route data is 0.71 / 1.11 / 1.75 ns (fast /
+  typ / slow). Physical T_IO is not measured yet: [g5_spi_timing.md](g5_spi_timing.md).
 - `host/test_host.py`: the host library (`host/protoemu.py`, `host/drivers.py`) against the
   model behind the same 32-bit frame protocol as the silicon.
 - `verif/i2c_rtl/`: the I2C program, loaded over SPI, against the OpenCores `i2cSlave`

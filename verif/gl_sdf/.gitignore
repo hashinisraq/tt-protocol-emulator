@@ -1,0 +1,6 @@
+sim_build/
+results*.xml
+glitch_report.txt
+out/
+pdk/
+__pycache__/
