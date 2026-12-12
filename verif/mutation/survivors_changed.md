@@ -43,7 +43,7 @@ or all at once: `python3 equiv_all.py`.
 | pe_core.v:172:30 | `glb_rd` decode `&&` → `\|\|` | equivalent | equivalent | `glb_rd` only feeds the lint wire |
 | pe_core.v:172:39 | `glb_rd` decode `==` → `!=` | equivalent | equivalent | same |
 | pe_core.v:207:19 | BAD_CMD loop `x < N` → `<= N` | equivalent | equivalent | |
-| pe_core.v:265:26 | level loop `l < N` → `<= N` | equivalent | equivalent | still bounded by `l < 4` |
+| pe_core.v:265:26 | level loop guard `l < 4` → `l <= 4` | equivalent | equivalent | the loop is still bounded by `l < N` (N ≤ 4) |
 | pe_core.v:317:19 | `_unused` lint wire | equivalent (8,125) | equivalent (10,556) | |
 | pe_engine.v:305:31 | default `flag_idx = 0` → `1` | equivalent* (8,108) | equivalent* (10,533) | *blacklist, see below |
 | pe_engine.v:305:48 | default `flag_val = 0` → `1` | equivalent* (8,120) | equivalent* (10,549) | *blacklist, see below |
@@ -84,7 +84,7 @@ sample of the whole file dilutes.
 | pe_core.v:132 | effective-ownership generate `g < N` to `<= N` | extra iteration writes bits beyond the bus: dropped |
 | pe_core.v:172 (2) | `glb_rd` decode | `glb_rd` only feeds the lint `_unused` wire |
 | pe_core.v:207 | BAD_CMD loop `x < N` to `<= N` | extra iteration reads `en[N]` (does not exist) |
-| pe_core.v:265 | FIFO level loop `l < N` to `<= N` | still bounded by `l < 4`; engine 3's bits read 0; formal proof (levels bits 15:12 = 0) passes |
+| pe_core.v:265 | FIFO level loop guard `l < 4` to `l <= 4` | the loop is still bounded by `l < N`, and N ≤ 4 |
 | pe_core.v:317 | `_unused` lint wire | not connected |
 | pe_engine.v:305 (2) | defaults of `flag_idx` / `flag_val` | only used when `flag_we` is set, which always assigns them |
 | pe_engine.v:309 | default `will_push = 1` | always assigned before use (on a changed line only because `drv_any` was added to it) |
