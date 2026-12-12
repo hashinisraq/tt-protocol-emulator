@@ -1,0 +1,29 @@
+# equiv_compat.sh 4, m2-closure, 2026-12-12
+# yosys: Yosys 0.71 (git sha1 b4c586fd3, Release, Clang /workspace/YoWASP/yosys/wasi-sdk-33.0-x86_64-linux/share/cmake/../..//bin/clang++ 22.1.0)
+-- Running command `read_rtlil build/gold.il; read_rtlil build/gate.il; equiv_make -blacklist blacklist.txt gold gate eq;   hierarchy -top eq; tee -q -o build/outputs.txt select -list o:*;   tee -q -o build/outputs_equiv.txt select -list t:$equiv %x:+[Y] o:* %i;   equiv_simple -seq 4; equiv_induct -seq 4; tee -o build/status.txt equiv_status; equiv_status -assert' --
+5. Executing EQUIV_SIMPLE pass.
+Found 7993 unproven $equiv cells (705 groups) in eq:
+ Grouping SAT models for \u_core.g_eng[0].u_eng.cfg[0]:
+ezsat
+    success!
+Proved 7948 previously unproven $equiv cells.
+
+6. Executing EQUIV_INDUCT pass.
+Found 45 unproven $equiv cells in module eq:
+  Proving existence of base case for step 1. (1323839 clauses over 488230 variables)
+  Proving induction step 1. (2718797 clauses over 1001294 variables)
+  Proof for induction step holds. Entire workset of 45 cells proven!
+Proved 45 previously unproven $equiv cells.
+
+7. Executing EQUIV_STATUS pass.
+Found 7993 $equiv cells in eq:
+  Of those cells 7993 are proven and 0 are unproven.
+  Equivalence successfully proven!
+
+8. Executing EQUIV_STATUS pass.
+Found 7993 $equiv cells in eq:
+  Of those cells 7993 are proven and 0 are unproven.
+  Equivalence successfully proven!
+
+End of script. Logfile hash: 5cfd0279dd, time: 91.76s, user: 91.77s, system: 0.00s
+Yosys 0.71 (git sha1 b4c586fd3, Release, Clang /workspace/YoWASP/yosys/wasi-sdk-33.0-x86_64-linux/share/cmake/../..//bin/clang++ 22.1.0)

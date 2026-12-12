@@ -1,12 +1,15 @@
 # G3: compatibility miter, host-bus properties, structural host-bus check
 
-Frozen decisions used (relayed from the spec owner, Dec 12): spec 6.1 compares the Step 3a core
+Status: G3 reviewed Dec 12. C1, C2, C4 and C5 accepted as resolved below; F_H_STABLE stays
+PROPOSED (C3). Frozen decisions used (relayed from the spec owner, Dec 12): spec 6.1 compares the Step 3a core
 with the approved Step 1 core; the host-bus properties F_HOST_ONE, F_HV_PULSE, F_H_STABLE and
 F_HOST_EXCL; the structural check of the top-level host bus. Items whose exact frozen text was
 not recovered are marked PROPOSED and listed under "Clarifications".
 
 References: Step 1 = tag `step1-approved` (d176db7). Step 3a RTL = da51205 (unchanged on
-`m2-closure`). Tools: Yosys 0.71, yosys-smtbmc, Z3.
+`m2-closure`). Tools: Yosys 0.71 (git b4c586fd3, YoWASP build), yosys-smtbmc, Z3 5.5.0. The
+equivalence uses Yosys' built-in SAT solver (ezSAT/MiniSat), not Z3; the BMC and k-induction
+proofs use Z3.
 
 ## 1. Compatibility (spec 6.1)
 
@@ -33,8 +36,8 @@ Constraints (sanitizer), as frozen:
 |---|---|
 | Commands 10 and 11 absent | `h_cmd != 10 && h_cmd != 11` |
 | CTRL[10:8] = 0 | `!(h_cmd == 6 && h_data[10:8] != 0)` |
-| WR_CFG address != 11 | `!(h_cmd == 2 && h_addr[3:0] == 11)` (decoded address, see C1) |
-| RD_DBG address <= 6 | `!(h_cmd == 9 && h_addr[3:0] > 6)` (decoded address, see C1) |
+| WR_CFG address != 11 | `!(h_cmd == 2 && h_addr[3:0] == 11)`: the effective decoded register address, so every alias (0x0B, 0x1B, ..., 0x9B, ..., 0xFB) is excluded (C1) |
+| RD_DBG address <= 6 | `!(h_cmd == 9 && h_addr[3:0] > 6)`: decoded address, aliases included (C1) |
 | No IN source 7 | no WR_IMEM / EXEC word with op 010 and args[7:5] = 7 |
 | No PUSH bit 4 | no WR_IMEM / EXEC word with op 100, dir 0 (PUSH) and args[4] = 1 |
 | CMD 12..15, ENG >= 3 | unconstrained |
@@ -48,7 +51,7 @@ Compared outputs:
 |---|---|
 | `uo_out[6:0]`, `uio_out`, `uio_oe` | every cycle, all bits |
 | `status[11:0]` | every cycle |
-| `h_rdata` | RD_RXF and RD_DBG (address <= 6): all 16 bits; RD_STATUS: bits 11:0 (see C2); other cycles: not compared |
+| `h_rdata` | RD_RXF and RD_DBG (decoded address <= 6): all 16 bits; RD_STATUS: bits 11:0 only (C2: bit 12, ERR_ANY, is new Step 3a behaviour outside the Step 1 contract); other cycles: not compared |
 
 Not part of the contract: ERR and its bits 11..14, status bit 12 and up, RD_DBG 7 / 8,
 PIN_CONFLICT.
@@ -72,11 +75,26 @@ The two negative runs show the constraints are needed and the paired ALLOW invar
 work.
 
 Proof method and limits, stated explicitly:
-- Unbounded: induction over 4 steps on the matched state (`equiv_induct -seq 4`).
-- Base case: both cores leave reset with equal state. That holds for every register with a
-  reset. Storage without a reset (IMEM, FIFO memories) is matched by name, so the equivalence
-  covers runs in which that storage holds the same contents in both. This is the meaning of
-  "same program, same inputs" (see C5).
+- Unbounded. `equiv_simple -seq 4` proved 7948 cells; `equiv_induct -seq 4` proved the other 45
+  ("Proof for induction step holds. Entire workset of 45 cells proven!", step 1); final
+  `equiv_status -assert`: 7993 proven, 0 unproven. Log summary:
+  `verif/formal/compat/logs/equiv_compat_summary.txt`; full log:
+  `verif/formal/compat/logs/equiv_compat_seq4.log.gz` (91.8 s).
+- Base case (C5, accepted with this scope): the proof establishes equivalence for
+  corresponding initial storage states. Registers with a reset start equal after reset.
+  Storage without a reset (IMEM, FIFO memories) is matched by name, so it is assumed to hold
+  the same initial contents in both cores. The proof says nothing about runs in which that
+  storage starts with arbitrary, independent values in the two designs.
+
+Command: `verif/formal/compat/equiv_compat.sh 4` (from `verif/formal/run_formal.sh`, step
+`compat_equiv`). Yosys commands (gold and gate built separately, then compared):
+
+```
+read_verilog -DSYNTHESIS <core files> equiv_compat.v; hierarchy -top compat_<gold|gate>
+prep -top compat_<gold|gate> -flatten; memory; opt_clean
+equiv_make -blacklist blacklist.txt gold gate eq; hierarchy -top eq
+equiv_simple -seq 4; equiv_induct -seq 4; equiv_status -assert
+```
 
 ### Bounded cross-check (BMC miter)
 
@@ -99,8 +117,8 @@ embedded harness assumption enters.
 | Property | Status | Assertion |
 |---|---|---|
 | F_HV_PULSE | frozen | `if ($past(h_valid)) assert (!h_valid);` (existing P3) |
-| F_HOST_ONE | frozen; met by construction | One host transaction per clock: the bus is a single `h_valid` with a single `h_cmd/h_eng/h_addr/h_data`. That the core has no second source is the structural check A1 (section 3). No separate assertion. |
-| F_H_STABLE | PROPOSED form (see C3) | `if (!h_valid) assert ({h_cmd,h_eng,h_addr,h_data} == $past({h_cmd,h_eng,h_addr,h_data}));` |
+| F_HOST_ONE | frozen; met by construction (C4: no additional assertion required) | One host transaction per clock: the bus is a single scalar `h_valid` with a single `h_cmd/h_eng/h_addr/h_data`. That the core has no second source is the structural check A1 (section 3). |
+| F_H_STABLE | PROPOSED, not frozen (C3). Not recovered frozen-spec wording. | `if (!h_valid) assert ({h_cmd,h_eng,h_addr,h_data} == $past({h_cmd,h_eng,h_addr,h_data}));` Fields: all 32 command bits `h_cmd[3:0]`, `h_eng[3:0]`, `h_addr[7:0]`, `h_data[15:0]`. Not covered: `h_valid` itself (F_HV_PULSE), `spi_abort`. Reset: checked only in cycles where the current and the previous cycle are out of reset (`rst_n && $past(rst_n)`, after the initial cycle); in reset the fields are cleared to 0 and the property does not apply. |
 | F_FRAME_ONE | PROPOSED, additional | at most one command per CS-low frame: `if (h_valid) assert (!s_seen);`, `s_seen` set by a command, cleared at CS fall. Inductive helper `assert (s_seen == (s_n == 32 && !h_valid));` |
 | F_HOST_EXCL | frozen intent | per engine, in the `core` proof: the CTRL strobes (restart, release) never coincide with WR_TXF, WR_CFG, WR_IMEM, RD_RXF, EXEC or STEP to the same engine, and a CTRL strobe implies a CTRL command (so restart never coincides with a host TX FIFO push). The engine proof does not assume this exclusivity. |
 
@@ -129,7 +147,17 @@ Injected bugs:
 - `u_core.h_valid` ORed with raw `ui_in[0]` in `project.v`: A1 and B1 FAIL.
 - `h_valid` made combinational after its register in `pe_host_spi`: A2 FAIL.
 
-## Clarifications requested
+## Clarifications (resolved Dec 12)
+
+| | Resolution |
+|---|---|
+| C1 | ACCEPTED: the WR_CFG / RD_DBG restrictions apply to the decoded address `h_addr[3:0]`, aliases included. |
+| C2 | ACCEPTED: RD_STATUS compared on bits 11:0; bit 12 (ERR_ANY) is outside the Step 1 contract. |
+| C3 | F_H_STABLE stays PROPOSED, not frozen. |
+| C4 | No additional F_HOST_ONE assertion; F_HOST_EXCL stays a separate property. |
+| C5 | ACCEPTED with scope: equivalence for corresponding initial storage states (section 1). |
+
+Original questions:
 
 - **C1:** "WR_CFG address != 11" and "RD_DBG address <= 6" are applied to the decoded register
   address `h_addr[3:0]`, which both cores use. Read literally on the 8-bit frame address, an
