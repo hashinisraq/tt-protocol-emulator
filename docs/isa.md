@@ -253,9 +253,19 @@ original behaviour.
 | 0xC..0xF | - | invalid: BAD_CMD |
 
 EXEC / STEP to an **enabled** engine break the host rule: they set BAD_CMD and still execute
-in that cycle (EXEC: the given instruction; STEP: the next instruction, delay cleared). The
-engine's clock divider keeps counting in that cycle; if its tick falls in that cycle, the
-tick is used by the host command (no second instruction and no delay decrement that cycle).
+in that cycle (EXEC: the given instruction, PC not advanced unless it jumps; STEP: the next
+instruction, delay counter cleared first). Divider semantics in that cycle:
+
+- The fractional divider accumulator advances exactly as in any enabled cycle
+  (`acc += 256`, and when it reaches the divisor, `acc -= divisor`). So the divider phase is
+  unchanged: every later ordinary tick falls in the same cycle as it would without the host
+  command.
+- If the divider reaches its terminal count in that cycle, the ordinary tick of that cycle is
+  **consumed** by the host command: no program instruction issues and the delay counter is
+  not decremented in that cycle. The program therefore runs one tick later than it would have
+  (that tick's work is lost), while the tick grid itself does not move.
+- If the divider does not reach terminal count, only the host command executes; nothing else
+  changes.
 
 Engine commands (WR_IMEM, WR_CFG, WR_TXF, RD_RXF, EXEC, STEP, RD_DBG) to an engine that
 does not exist set BAD_CMD and do nothing (reads return 0). Bad commands never change state

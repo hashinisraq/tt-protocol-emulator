@@ -156,3 +156,9 @@
     else if ($past(acc) + 25'd256 >= $past(div)) assert (acc == $past(acc) + 25'd256 - $past(div));
     else                     assert (acc == $past(acc) + 25'd256);
   end
+  // EXEC (never in the same cycle as STEP: one host command per cycle) never touches the
+  // delay counter (an ordinary tick in that cycle is consumed: no
+  // decrement); STEP clears it before executing, so afterwards it holds the executed
+  // instruction's delay. Holds with and without the host rule (FV_EXEC_ANY).
+  always @(posedge clk) if (f_ok && $past(f_ok) && !$past(restart) && $past(exec_valid) && !$past(step))
+    assert (delay == $past(delay));

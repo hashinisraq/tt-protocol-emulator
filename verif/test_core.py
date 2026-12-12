@@ -1494,3 +1494,25 @@ async def test_random_exec_enabled(dut):
             await ls.cycle(op, pins_lo, uio)
         dut._log.info(f"exec-enabled seed {seed}: {cycles} cycles ok")
     dut._log.info(f"random EXEC/STEP to enabled engines: {seeds} seeds, {ls.ncycles} cycles, 0 mismatches")
+
+
+@cocotb.test()
+async def test_release_only_engines_0_to_2(dut):
+    """CTRL[10:8] release engines 0..2 only: with N = 4 (non-silicon build), CTRL[11] and the
+    other reserved CTRL bits release nothing; RTL == model every clock."""
+    ls = Lockstep(dut)
+    await ls.reset()
+    for e in range(N):
+        await ls.cycle((WR_CFG, e, 3, (12 + e) | (1 << 5)))            # SET_BASE 12+e, 1 pin
+        await ls.cycle((EXEC, e, 0, 0xC001))                             # set pins, 1
+    own = [ls.model.raw_own(e) for e in range(N)]
+    for data in (1 << 11, 0xF000, 1 << 11 | 1 << 7):        # no enable: IMEM never written
+        await ls.cycle((CTRL, 0, 0, data))
+        await ls.cycle()
+        assert [ls.model.raw_own(e) for e in range(N)] == own, hex(data)
+    await ls.cycle((CTRL, 0, 0, 0b111 << 8))
+    await ls.cycle()
+    assert [ls.model.raw_own(e) for e in range(min(N, 3))] == [0] * min(N, 3)
+    if N > 3:
+        assert ls.model.raw_own(3) == own[3]                             # engine 3 keeps its pin
+    dut._log.info(f"release limited to engines 0..2 (N = {N})")

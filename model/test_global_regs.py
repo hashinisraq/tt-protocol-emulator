@@ -126,6 +126,39 @@ def test_exec_step_while_enabled_is_bad():
     assert chip.err == 0
 
 
+def test_exec_enabled_keeps_tick_grid():
+    """With and without an illegal EXEC to the running engine: the cycles in which the divider
+    reaches terminal count are identical (phase unchanged); an EXEC on a terminal-count cycle
+    consumes that ordinary tick (the program falls one tick behind), on any other cycle it
+    does not."""
+    prog = ".wrap_target\n set x, 1\n set x, 2\n set x, 3\n.wrap"
+    seen = set()
+    for div, frac, exec_at in ((3, 0, 8), (3, 0, 7), (2, 0, 9), (2, 0, 10), (2, 128, 11),
+                               (2, 128, 12)):                      # (CLKDIV int, frac, EXEC cycle)
+        runs = []
+        for with_exec in (False, True):
+            chip = Chip(N)
+            start(chip, 0, prog, clkdiv_int=div, clkdiv_frac=frac)
+            e = chip.eng[0]
+            grid, xs = [], []
+            for c in range(40):
+                tc = e.acc + 256 >= e.clkdiv                      # terminal count this cycle
+                grid.append(tc)
+                run(chip, (EXEC, 0, 0, 0xA042) if (with_exec and c == exec_at) else None)  # nop
+                xs.append(e.pc)
+            runs.append((grid, xs, tc))
+        (g0, pc0, _), (g1, pc1, _) = runs
+        assert g0 == g1, "divider phase must not change"
+        consumed = g0[exec_at]
+        seen.add(consumed)
+        if consumed:
+            assert pc1[exec_at] == pc1[exec_at - 1], "the consumed tick issues no program instruction"
+            assert pc1[exec_at + 1:] != pc0[exec_at + 1:]
+        else:
+            assert pc1 == pc0, "an EXEC off the tick grid does not disturb the program"
+    assert seen == {True, False}, "both cases (terminal count / not) must be exercised"
+
+
 def test_exec_step_while_enabled_executes_and_divider_runs():
     """EXEC / STEP to an enabled engine: BAD_CMD, the command still executes, and the engine's
     divider keeps counting (a tick due in that cycle is consumed by the host command)."""

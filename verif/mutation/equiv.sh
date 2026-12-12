@@ -13,4 +13,4 @@ top=$1; g=$2; m=$3; shift 3
 gf=""; mf=""; for f in "$@"; do gf="$gf $g/$f"; mf="$mf $m/$f"; done
 yosys -q -p "read_verilog -DSYNTHESIS $gf; hierarchy -top $top ${CHP:-}; prep -top $top -flatten; memory; opt_clean; rename $top gold; write_rtlil $m/gold.il" || exit 3
 yosys -q -p "read_verilog -DSYNTHESIS $mf; hierarchy -top $top ${CHP:-}; prep -top $top -flatten; memory; opt_clean; rename $top gate; write_rtlil $m/gate.il" || exit 3
-yosys -q -l $m/eq.log -p "read_rtlil $m/gold.il; read_rtlil $m/gate.il; equiv_make ${BL:+-blacklist $BL} gold gate eq; hierarchy -top eq; equiv_simple -seq 4; equiv_induct -seq 4; equiv_status -assert"
+yosys -q -l $m/eq.log -p "read_rtlil $m/gold.il; read_rtlil $m/gate.il; equiv_make ${BL:+-blacklist $BL} gold gate eq; hierarchy -top eq; tee -q -o $m/outputs.txt select -list o:*; tee -q -o $m/outputs_equiv.txt select -list t:\$equiv %x:+[Y] o:* %i; equiv_simple -seq 4; equiv_induct -seq 4; equiv_status -assert"
