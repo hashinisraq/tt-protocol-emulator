@@ -217,6 +217,37 @@ Step 3a paths (slow corner):
 | pins `uo_out` / `uio_out` / `uio_oe` | +32.579 / +32.611 / +32.596 ns | +32.425 / +32.418 / +32.379 ns | now start at `ALLOW` (AND gate before the priority mux) |
 | SPI `rd_latch` | +29.499 ns | +29.366 ns | RD_DBG 7 / 8 and RD_GLB PIN_CONFLICT legs on the read mux |
 
+### Step 3a routed (CI run 48817588543, `da51205`, pinned toolchain)
+
+Reference: Step 1 run 48365034930, reproduced byte for byte by run 48802796329
+([routed/reproduction_step1.md](routed/reproduction_step1.md)). Full report:
+[routed/step3a_vs_step1.md](routed/step3a_vs_step1.md).
+
+| Item | Step 1 | Step 3a | Delta |
+|---|---|---|---|
+| Placed std cells | 42,721 | 43,011 | +290 |
+| Std-cell area | 585,133 µm² | 589,059 µm² | +3,926 µm² |
+| Utilisation | 48.43 % | 48.76 % | +0.33 pt |
+| Flip-flops | 3,168 | 3,231 | +63 |
+| Hold buffers | 2,915 | 2,991 | +76 |
+| Placement HPWL | 1.996 m | 2.155 m | +8.0 % |
+| Global-route wire length | 3.074 m | 4.124 m | +34.2 % |
+| Routed wire length | 2.350 m | 2.801 m | +19.2 % |
+| Setup WS fast / typ / slow | +21.887 / +19.340 / +14.392 ns | +20.818 / +17.817 / +11.690 ns | -1.069 / -1.524 / -2.702 ns |
+| Hold WS fast / typ / slow | +0.096 / +0.296 / +0.632 ns | +0.065 / +0.280 / +0.635 ns | -0.031 / -0.016 / +0.003 ns |
+| Setup / hold TNS, violations | 0 / 0 | 0 / 0 | |
+| Max cap / slew (slow) / fanout | 52 / 166 / 66 | 178 / 512 / 57 | |
+| Route DRC, Magic DRC, LVS, antenna | 0 | 0 | |
+| Power (typ) | 7.90 mW | 8.10 mW | +0.20 mW |
+| gds / precheck / gl_test (run 48817588543, all jobs and artifacts on `da51205`) | pass | pass | |
+
+Worst setup path, slow corner: `h_valid` -> engine 1 `rx_mem[3][4]` (host EXEC / RX pop
+into the engine push path), 116 cells: logic 11.84 ns (26 cells), buffers 7.71 ns (20),
+wire 1.26 ns. Step 1's worst path (`cfg[2][14]` -> `e_oe_val[18]`): logic 11.79 ns (22),
+buffers 5.72 ns (12), wire 0.53 ns. Same logic depth; the slack loss is buffering and wire,
+consistent with the +8 % placement and +34 % global-route wire length. Neither path contains
+Step 3a logic.
+
 ## Comparison reference and pinned toolchain
 
 Step 1 is approved. Reference for every later routed comparison: commit `d176db7`, tag
@@ -236,5 +267,6 @@ like-for-like baseline is the re-run 48361191246 on the same toolchain as Step 1
 
 | Item | Step 1 value | Watch for |
 |---|---|---|
-| Fast-corner worst hold slack | +0.096 ns (baseline +0.110 ns) | any drop toward 0; report the worst hold path endpoints each step |
-| Max-fanout pins on host write-decode buffers that include `ERR[0]` / `ERR[2]` | 3 pins, fanout 9 against limit 8 | count and fanout of these pins, and any new decode-net fanout pins caused by the step's registers |
+| Fast-corner worst hold slack | +0.096 ns (baseline +0.110 ns); **Step 3a +0.065 ns** (`u_spi.rx_sr[11]` -> `h_data[12]`) | any drop toward 0; the flow repairs hold to `GRT_RESIZER_HOLD_SLACK_MARGIN` = 0.05 ns, so values near +0.05 to +0.07 ns are the flow's target, not a trend to zero |
+| Max-fanout pins on host write-decode buffers that include `ERR[0]` / `ERR[2]` | 3 pins, fanout 9 against limit 8; **Step 3a: all 3 fixed**, 1 new decode pin whose cone includes `ERR[12]` (PIN_DENIED) | count and fanout of these pins, and any new decode-net fanout pins caused by the step's registers |
+| Host write-data bus `h_data` max slew / cap (added at Step 3a) | max-cap: all 16 bits in both Step 1 and Step 3a; max-slew (slow): 8 bits at Step 1, all 16 at Step 3a (ALLOW adds 45 flop loads on `h_data[14:0]`) | growth with each new host-written register (3c: IRQ, IRQ_CFG; 3b: TS_DIV) |
