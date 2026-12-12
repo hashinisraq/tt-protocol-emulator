@@ -1516,3 +1516,41 @@ async def test_release_only_engines_0_to_2(dut):
     if N > 3:
         assert ls.model.raw_own(3) == own[3]                             # engine 3 keeps its pin
     dut._log.info(f"release limited to engines 0..2 (N = {N})")
+
+
+@cocotb.test()
+async def test_push_drop_per_engine(dut):
+    """PUSH_DROP for every engine: engine k (k < 3) sets only ERR[8+k]; a restart of engine k
+    on its drop tick suppresses ERR[8+k]; a restart of a different engine on that tick does not;
+    with N = 4, a drop on engine 3 sets no ERR bit. RTL == model every clock."""
+    ls = Lockstep(dut)
+    await ls.reset()
+    prog = ".wrap_target\n push noblock\n.wrap"
+    for k in range(N):
+        await g_clear_err(ls)
+        await g_start(ls, k, prog)
+        await g_idle(ls, 10)                                      # RX FIFO full, drops every clock
+        exp = 1 << (ERR_PUSH_DROP + k) if k < 3 else 0
+        assert ls.model.err == exp, (k, hex(ls.model.err))
+        await ls.ctrl(0)
+        await g_idle(ls, 2)
+        await g_clear_err(ls)
+        # restart on the drop tick: own engine suppresses, another engine does not
+        for other in sorted({k, (k + 1) % N}):
+            e = ls.model.eng[k]
+            ticks = lambda: e.enabled and e.acc + 256 >= e.clkdiv  # noqa: E731
+            await g_start(ls, k, prog, clkdiv_int=8)
+            await g_idle(ls, 60)
+            await ls.ctrl(0)                                      # stop, then clear the drop history
+            await g_idle(ls, 2)
+            await g_clear_err(ls)
+            await ls.ctrl(1 << k)                                 # resume without restart: FIFO still full
+            while not ticks():
+                await ls.cycle()
+            await ls.ctrl(1 << k, 1 << other)                     # restart 'other' (kept disabled) on k's drop tick
+            await ls.cycle()
+            got = bool(ls.model.err & (1 << (ERR_PUSH_DROP + k))) if k < 3 else False
+            assert got == (k < 3 and other != k), (k, other, hex(ls.model.err))
+            await ls.ctrl(0)
+            await g_idle(ls, 2)
+    dut._log.info(f"PUSH_DROP per engine ok (N = {N})")
